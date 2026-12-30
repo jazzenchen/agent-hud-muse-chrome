@@ -29,7 +29,10 @@ const CAPABILITIES = {
   interrupt: true,
   focus: true,
   quota: true,
+  hud_call: true,
 };
+
+const HUD_CALL_TIMEOUT_MS = 20000;
 
 const STORAGE_KEYS = {
   STATUS: "bridgeStatus",
@@ -40,6 +43,100 @@ const STORAGE_KEYS = {
 
 /** Live non-serializable Chrome Native Messaging Port handle. */
 let nativePort = null;
+
+/** Ephemeral in-flight hud_call promise resolvers (cleared on disconnect/timeout). */
+const pendingHudCalls = new Map();
+
+function rejectAllPendingHudCalls(reason) {
+  for (const [id, entry] of pendingHudCalls) {
+    clearTimeout(entry.timer);
+    entry.resolve({
+      type: "hud_result",
+      id,
+      ok: false,
+      error: reason,
+    });
+  }
+  pendingHudCalls.clear();
+}
+
+async function sendHudCall(method, args = {}) {
+  const connected = await ensureNativeConnection(false);
+  const id = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  if (!connected || !nativePort) {
+    return {
+      type: "hud_result",
+      id,
+      ok: false,
+      error: "Agent HUD bridge is not connected",
+    };
+  }
+
+  return await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingHudCalls.delete(id);
+      resolve({
+        type: "hud_result",
+        id,
+        ok: false,
+        error: `Timed out waiting for Agent HUD response to ${method}`,
+      });
+    }, HUD_CALL_TIMEOUT_MS);
+
+    pendingHudCalls.set(id, { resolve, timer });
+    const sent = sendToNative({
+      type: "hud_call",
+      id,
+      method,
+      arguments: args && typeof args === "object" ? args : {},
+    });
+    if (!sent) {
+      clearTimeout(timer);
+      pendingHudCalls.delete(id);
+      resolve({
+        type: "hud_result",
+        id,
+        ok: false,
+        error: "Failed to send hud_call to Agent HUD",
+      });
+    }
+  });
+}
+
+function formatHudContextPrompt(listResult) {
+  const sessions = Array.isArray(listResult?.sessions)
+    ? listResult.sessions
+    : Array.isArray(listResult)
+      ? listResult
+      : [];
+  const lines = [
+    "[Agent HUD Context]",
+    "You can control local AI agents via Agent HUD by outputting a fenced ```agenthud JSON block. The user will click 'Run in Agent HUD' to approve and execute it.",
+    "",
+    "Supported methods:",
+    '- `list_sessions`: `{"method":"list_sessions","arguments":{"scope":"recent"}}`',
+    '- `send_message`: `{"method":"send_message","arguments":{"to":"<session_id>","text":"..."}}`',
+    '- `start_session`: `{"method":"start_session","arguments":{"agent":"<agent>","cwd":"<path>","text":"..."}}`',
+    '- `get_message`: `{"method":"get_message","arguments":{"id":"<message_id>"}}`',
+    '- `list_models`: `{"method":"list_models","arguments":{}}`',
+    "",
+  ];
+  if (sessions.length > 0) {
+    lines.push("Active / recent Agent HUD sessions:");
+    for (const s of sessions.slice(0, 12)) {
+      const id = s.id || s.session_id || s.sessionId || "unknown";
+      const agent = s.agent?.name || s.agent?.id || s.agent || "";
+      const title = (s.title || s.name || "").replace(/\s+/g, " ").trim();
+      const status = s.delivery?.status || s.status || "";
+      const parts = [id, agent, title, status ? `(${status})` : ""].filter(Boolean);
+      lines.push(`- ${parts.join(" · ")}`);
+    }
+  } else {
+    lines.push("No recent Agent HUD sessions reported yet (you can run `list_sessions` or `start_session`).");
+  }
+  lines.push("");
+  return lines.join("\n");
+}
 
 function detectBrowserName() {
   const ua = globalThis.navigator?.userAgent || "";
@@ -212,6 +309,7 @@ async function connectToHost(hostName, allowFallback) {
       const errMsg = chrome.runtime.lastError?.message || "Native host disconnected";
       if (nativePort === port) {
         nativePort = null;
+        rejectAllPendingHudCalls(errMsg);
       }
       void (async () => {
         if (allowFallback && hostName === PRIMARY_HOST_NAME && !receivedAnyMessage) {
@@ -365,6 +463,16 @@ async function handleNativeMessage(message, hostName) {
         lastPingAt: Date.now(),
         lastError: null,
       });
+      break;
+    }
+    case "hud_result": {
+      const id = message.id;
+      const pending = id ? pendingHudCalls.get(id) : null;
+      if (pending) {
+        pendingHudCalls.delete(id);
+        clearTimeout(pending.timer);
+        pending.resolve(message);
+      }
       break;
     }
     case "command": {
@@ -681,7 +789,47 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
+      if (message.type === "muse_hud_call") {
+        const res = await sendHudCall(message.method, message.arguments || {});
+        sendResponse(res);
+        return;
+      }
+
       // Messages from popup UI
+      if (message.type === "popup_inject_hud_context") {
+        const res = await sendHudCall("list_sessions", { scope: "recent" });
+        if (!res.ok) {
+          sendResponse({
+            ok: false,
+            error: res.error || "Failed to list Agent HUD sessions",
+          });
+          return;
+        }
+        const text = formatHudContextPrompt(res.result);
+        const tab = await resolveTargetTab(message.sessionId || "");
+        if (!tab) {
+          sendResponse({
+            ok: true,
+            injected: false,
+            text,
+            error: "No open Meta Muse tab found",
+          });
+          return;
+        }
+        const tabResp = await sendTabCommand(tab.id, {
+          type: "muse_command",
+          action: "inject_context",
+          text,
+        });
+        sendResponse({
+          ok: true,
+          injected: Boolean(tabResp?.ok),
+          text,
+          error: tabResp?.ok ? undefined : tabResp?.error,
+        });
+        return;
+      }
+
       if (message.type === "popup_get_status") {
         await ensureNativeConnection(false);
         const [status, sessions, lastQuota, tabs] = await Promise.all([

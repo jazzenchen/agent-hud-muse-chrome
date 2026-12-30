@@ -27,6 +27,7 @@ const CAPABILITIES = {
   interrupt: true,
   focus: true,
   quota: true,
+  hud_call: true,
 };
 
 function loadExtensionIconDataUrl() {
@@ -276,7 +277,12 @@ function connectHudSocket() {
 
 function handleHudMessage(msg) {
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "command") {
+  if (
+    msg.type === "command" ||
+    msg.type === "hud_result" ||
+    msg.type === "status" ||
+    msg.type === "hello_ack"
+  ) {
     writeNativeMessage(msg);
   }
 }
@@ -347,6 +353,18 @@ function handleExtensionMessage(msg) {
 
   if (msg.type === "quota") {
     sendHudLine(msg);
+    return;
+  }
+
+  if (msg.type === "hud_call") {
+    if (!sendHudLine(msg)) {
+      writeNativeMessage({
+        type: "hud_result",
+        id: msg.id || "",
+        ok: false,
+        error: "Agent HUD socket is not connected",
+      });
+    }
     return;
   }
 }

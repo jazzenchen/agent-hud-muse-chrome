@@ -390,6 +390,8 @@
     } else if (!waitingNow && lastWaitingSignal) {
       lastWaitingSignal = false;
     }
+
+    scanForAgentHudCommandBlocks();
   }
 
   function scheduleEvaluation() {
@@ -465,6 +467,282 @@
       await sleep(150);
     }
     return null;
+  }
+
+  // --- Reverse Control: Inject Context & `agenthud` Command Block Confirmation Bar ---
+
+  const SUPPORTED_HUD_METHODS = new Set([
+    "list_sessions",
+    "send_message",
+    "start_session",
+    "get_message",
+    "list_models",
+  ]);
+
+  function parseAgentHudCommandBlock(preEl) {
+    const codeEl = preEl.querySelector("code") || preEl;
+    const raw = (codeEl.innerText || codeEl.textContent || "").trim();
+    if (!raw || raw.length > 32768) return null;
+
+    const cls = `${preEl.className || ""} ${codeEl.className || ""}`;
+    const isTaggedLang = /(?:^|\s)(?:language-|lang-)agenthud(?:\s|$)/i.test(cls);
+
+    // Strip optional leading "agenthud" header line if Muse renders language label inside <pre>
+    let jsonText = raw;
+    if (/^agenthud\s*\n/i.test(jsonText)) {
+      jsonText = jsonText.replace(/^agenthud\s*\n/i, "").trim();
+    }
+    if (!jsonText.startsWith("{") || !jsonText.endsWith("}")) {
+      return null;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    if (typeof parsed.method !== "string" || !SUPPORTED_HUD_METHODS.has(parsed.method)) {
+      return null;
+    }
+    if (!isTaggedLang && parsed.arguments !== undefined && typeof parsed.arguments !== "object") {
+      return null;
+    }
+
+    return {
+      method: parsed.method,
+      arguments:
+        parsed.arguments && typeof parsed.arguments === "object"
+          ? parsed.arguments
+          : {},
+    };
+  }
+
+  function summarizeHudCommand(cmd) {
+    const args = cmd.arguments || {};
+    if (cmd.method === "send_message" && args.to) {
+      return `send_message -> ${String(args.to).slice(0, 48)}`;
+    }
+    if (cmd.method === "start_session" && args.agent) {
+      return `start_session -> ${String(args.agent).slice(0, 32)}`;
+    }
+    return cmd.method;
+  }
+
+  function formatHudResultForChat(method, res) {
+    const payload = res?.ok ? res.result : { error: res?.error || "Unknown error" };
+    let serialized = "";
+    try {
+      serialized = JSON.stringify(payload, null, 2);
+    } catch {
+      serialized = String(payload);
+    }
+    if (serialized.length > 3500) {
+      serialized = `${serialized.slice(0, 3500)}\n... (truncated)`;
+    }
+    const status = res?.ok ? "ok" : "error";
+    return `[Agent HUD ${method} (${status})]\n\`\`\`json\n${serialized}\n\`\`\``;
+  }
+
+  function attachAgentHudBar(preEl, cmd) {
+    preEl.setAttribute("data-agenthud-cmd-attached", "1");
+
+    const bar = document.createElement("div");
+    bar.setAttribute("data-agenthud-cmd-bar", "1");
+    Object.assign(bar.style, {
+      marginTop: "6px",
+      marginBottom: "8px",
+      padding: "8px 10px",
+      borderRadius: "8px",
+      border: "1px solid rgba(56, 189, 248, 0.35)",
+      background: "rgba(15, 23, 42, 0.88)",
+      color: "#e2e8f0",
+      fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+      fontSize: "12px",
+      display: "flex",
+      flexDirection: "column",
+      gap: "6px",
+    });
+
+    const row = document.createElement("div");
+    Object.assign(row.style, {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: "8px",
+      flexWrap: "wrap",
+    });
+
+    const label = document.createElement("span");
+    label.textContent = `Agent HUD · ${summarizeHudCommand(cmd)}`;
+    Object.assign(label.style, {
+      fontWeight: "600",
+      color: "#7dd3fc",
+    });
+
+    const controls = document.createElement("div");
+    Object.assign(controls.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "6px",
+    });
+
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.textContent = "Run in Agent HUD";
+    Object.assign(runBtn.style, {
+      padding: "4px 10px",
+      borderRadius: "6px",
+      border: "1px solid rgba(56, 189, 248, 0.55)",
+      background: "rgba(56, 189, 248, 0.18)",
+      color: "#e0f2fe",
+      fontSize: "12px",
+      fontWeight: "600",
+      cursor: "pointer",
+    });
+
+    const sendBackBtn = document.createElement("button");
+    sendBackBtn.type = "button";
+    sendBackBtn.textContent = "Send result back to Muse";
+    sendBackBtn.hidden = true;
+    Object.assign(sendBackBtn.style, {
+      padding: "4px 10px",
+      borderRadius: "6px",
+      border: "1px solid rgba(16, 185, 129, 0.55)",
+      background: "rgba(16, 185, 129, 0.18)",
+      color: "#d1fae5",
+      fontSize: "12px",
+      fontWeight: "600",
+      cursor: "pointer",
+    });
+
+    const statusEl = document.createElement("div");
+    statusEl.hidden = true;
+    Object.assign(statusEl.style, {
+      fontSize: "11px",
+      color: "#94a3b8",
+    });
+
+    const resultPre = document.createElement("pre");
+    resultPre.hidden = true;
+    Object.assign(resultPre.style, {
+      margin: "0",
+      padding: "6px 8px",
+      borderRadius: "6px",
+      background: "rgba(2, 6, 23, 0.72)",
+      color: "#cbd5e1",
+      fontSize: "11px",
+      maxHeight: "160px",
+      overflow: "auto",
+      whiteSpace: "pre-wrap",
+      wordBreak: "break-word",
+    });
+
+    let lastFormattedResult = "";
+
+    runBtn.addEventListener("click", () => {
+      void (async () => {
+        runBtn.disabled = true;
+        runBtn.textContent = "Running…";
+        statusEl.hidden = false;
+        statusEl.textContent = `Calling Agent HUD (${cmd.method})…`;
+        try {
+          const res = await chrome.runtime.sendMessage({
+            type: "muse_hud_call",
+            method: cmd.method,
+            arguments: cmd.arguments,
+          });
+          lastFormattedResult = formatHudResultForChat(cmd.method, res);
+          statusEl.textContent = res?.ok
+            ? "Completed in Agent HUD"
+            : `Failed: ${res?.error || "Unknown error"}`;
+          statusEl.style.color = res?.ok ? "#34d399" : "#f87171";
+          resultPre.textContent = JSON.stringify(
+            res?.ok ? res.result : { error: res?.error || "Unknown error" },
+            null,
+            2,
+          ).slice(0, 2000);
+          resultPre.hidden = false;
+          sendBackBtn.hidden = false;
+          runBtn.textContent = "Run again";
+        } catch (err) {
+          statusEl.textContent = `Error: ${err?.message || err}`;
+          statusEl.style.color = "#f87171";
+          runBtn.textContent = "Retry";
+        } finally {
+          runBtn.disabled = false;
+        }
+      })();
+    });
+
+    sendBackBtn.addEventListener("click", () => {
+      void (async () => {
+        if (!lastFormattedResult) return;
+        sendBackBtn.disabled = true;
+        const resp = await handleSendMessage(lastFormattedResult);
+        if (resp?.ok) {
+          sendBackBtn.textContent = "Sent to Muse";
+        } else {
+          statusEl.textContent = resp?.error || "Could not send to Muse";
+          statusEl.style.color = "#f87171";
+          sendBackBtn.disabled = false;
+        }
+      })();
+    });
+
+    controls.appendChild(runBtn);
+    controls.appendChild(sendBackBtn);
+    row.appendChild(label);
+    row.appendChild(controls);
+    bar.appendChild(row);
+    bar.appendChild(statusEl);
+    bar.appendChild(resultPre);
+
+    preEl.insertAdjacentElement("afterend", bar);
+  }
+
+  function scanForAgentHudCommandBlocks() {
+    const root = document.querySelector("main, [role='main']") || document.body;
+    if (!root) return;
+    const blocks = root.querySelectorAll("pre:not([data-agenthud-cmd-attached='1'])");
+    for (const preEl of blocks) {
+      if (preEl.closest("form, [contenteditable='true']")) continue;
+      if (!isVisible(preEl)) continue;
+      const cmd = parseAgentHudCommandBlock(preEl);
+      if (cmd) {
+        attachAgentHudBar(preEl, cmd);
+      }
+    }
+  }
+
+  async function handleInjectContext(text) {
+    const contextText = String(text || "").trim();
+    if (!contextText) {
+      return { ok: false, session_id: currentSessionId || "", error: "Empty context text" };
+    }
+    const composer = await waitForComposer(4000);
+    if (!composer) {
+      return {
+        ok: false,
+        session_id: currentSessionId || "",
+        error: "Could not find visible Muse message composer",
+      };
+    }
+    const existing =
+      composer.tagName === "TEXTAREA" || composer.tagName === "INPUT"
+        ? composer.value || ""
+        : composer.innerText || composer.textContent || "";
+    const combined = existing.trim()
+      ? `${contextText}\n\n${existing}`
+      : `${contextText}\n`;
+    setNativeInputValue(composer, combined);
+    return {
+      ok: true,
+      session_id: currentSessionId || "",
+    };
   }
 
   async function handleSendMessage(text) {
@@ -984,6 +1262,11 @@
     (async () => {
       try {
         switch (message.action) {
+          case "inject_context": {
+            const res = await handleInjectContext(message.text);
+            sendResponse(res);
+            return;
+          }
           case "send_message": {
             const res = await handleSendMessage(message.text);
             sendResponse(res);

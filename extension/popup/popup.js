@@ -14,6 +14,7 @@ const quotaUpdatedEl = document.getElementById("quota-updated");
 const quotaBodyEl = document.getElementById("quota-body");
 const toastEl = document.getElementById("toast");
 
+const btnInjectContext = document.getElementById("btn-inject-context");
 const btnSyncQuota = document.getElementById("btn-sync-quota");
 const btnFocus = document.getElementById("btn-focus");
 const btnPing = document.getElementById("btn-ping");
@@ -160,6 +161,38 @@ async function focusTab(tabId) {
     showToast(String(err?.message || err));
   }
 }
+
+btnInjectContext.addEventListener("click", () => {
+  void (async () => {
+    btnInjectContext.disabled = true;
+    showToast("Fetching Agent HUD sessions…");
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "popup_inject_hud_context",
+      });
+      if (!res?.ok) {
+        showToast(res?.error || "Failed to fetch HUD context");
+        return;
+      }
+      if (res.text && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(res.text);
+        } catch {
+          // clipboard write is best-effort
+        }
+      }
+      if (res.injected) {
+        showToast("Injected HUD context into Muse composer (also copied)");
+      } else {
+        showToast("Copied HUD context to clipboard (open muse.ai to inject)");
+      }
+    } catch (err) {
+      showToast(String(err?.message || err));
+    } finally {
+      btnInjectContext.disabled = false;
+    }
+  })();
+});
 
 btnSyncQuota.addEventListener("click", () => {
   void (async () => {

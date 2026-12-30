@@ -241,6 +241,10 @@ h2 {
   color: #7dd3fc;
 }
 
+.btn-wide {
+  grid-column: 1 / -1;
+}
+
 .footer {
   min-height: 16px;
 }
