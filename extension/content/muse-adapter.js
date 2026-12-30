@@ -606,7 +606,7 @@
 
     const sendBackBtn = document.createElement("button");
     sendBackBtn.type = "button";
-    sendBackBtn.textContent = "Send result back to Muse";
+    sendBackBtn.textContent = "Resend";
     sendBackBtn.hidden = true;
     Object.assign(sendBackBtn.style, {
       padding: "4px 10px",
@@ -648,6 +648,7 @@
         runBtn.disabled = true;
         runBtn.textContent = "Running…";
         statusEl.hidden = false;
+        statusEl.style.color = "#94a3b8";
         statusEl.textContent = `Calling Agent HUD (${cmd.method})…`;
         try {
           const res = await chrome.runtime.sendMessage({
@@ -656,10 +657,6 @@
             arguments: cmd.arguments,
           });
           lastFormattedResult = formatHudResultForChat(cmd.method, res);
-          statusEl.textContent = res?.ok
-            ? "Completed in Agent HUD"
-            : `Failed: ${res?.error || "Unknown error"}`;
-          statusEl.style.color = res?.ok ? "#34d399" : "#f87171";
           resultPre.textContent = JSON.stringify(
             res?.ok ? res.result : { error: res?.error || "Unknown error" },
             null,
@@ -667,6 +664,25 @@
           ).slice(0, 2000);
           resultPre.hidden = false;
           sendBackBtn.hidden = false;
+          sendBackBtn.disabled = false;
+          sendBackBtn.textContent = "Resend";
+
+          const sendResp = await handleSendMessage(lastFormattedResult);
+          if (sendResp?.ok) {
+            if (res?.ok) {
+              statusEl.textContent = "Completed & sent to Muse";
+              statusEl.style.color = "#34d399";
+            } else {
+              statusEl.textContent = `Failed (sent error to Muse): ${res?.error || "Unknown error"}`;
+              statusEl.style.color = "#fbbf24";
+            }
+          } else {
+            const prefix = res?.ok
+              ? "Completed"
+              : `Failed (${res?.error || "Unknown error"})`;
+            statusEl.textContent = `${prefix} — auto-send failed: ${sendResp?.error || "could not submit"}`;
+            statusEl.style.color = "#f87171";
+          }
           runBtn.textContent = "Run again";
         } catch (err) {
           statusEl.textContent = `Error: ${err?.message || err}`;
@@ -684,12 +700,14 @@
         sendBackBtn.disabled = true;
         const resp = await handleSendMessage(lastFormattedResult);
         if (resp?.ok) {
-          sendBackBtn.textContent = "Sent to Muse";
+          sendBackBtn.textContent = "Resent";
+          statusEl.textContent = "Resent result to Muse";
+          statusEl.style.color = "#34d399";
         } else {
           statusEl.textContent = resp?.error || "Could not send to Muse";
           statusEl.style.color = "#f87171";
-          sendBackBtn.disabled = false;
         }
+        sendBackBtn.disabled = false;
       })();
     });
 
