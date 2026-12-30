@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "Agent HUD for Meta Muse",
+  "version": "0.1.0",
+  "description": "Connect Meta Muse (muse.ai) tabs to Agent HUD via Native Messaging for live session tracking, remote prompting, and quota sync.",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://muse.ai/*"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Agent HUD · Muse",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
+        "content/muse-adapter.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

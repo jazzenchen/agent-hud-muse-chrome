@@ -1,0 +1,4 @@
+.DS_Store
+node_modules/
+host/run-bridge.sh
+*.log

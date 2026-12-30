@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent HUD · Meta Muse</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="brand">
+          <img src="../icons/icon-48.png" alt="Agent HUD Muse" class="logo" />
+          <div>
+            <h1>Agent HUD · Muse</h1>
+            <p class="subtitle">Meta Muse Chrome Bridge</p>
+          </div>
+        </div>
+        <span id="overall-badge" class="pill pill-muted">Checking…</span>
+      </header>
+
+      <section class="card">
+        <div class="row">
+          <span class="label">Native Host</span>
+          <span id="native-status" class="value">—</span>
+        </div>
+        <div class="row">
+          <span class="label">Agent HUD</span>
+          <span id="hud-status" class="value">—</span>
+        </div>
+        <div class="row" id="error-row" hidden>
+          <span class="label">Detail</span>
+          <span id="error-text" class="value value-error"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Active Muse Tabs</h2>
+          <span id="tab-count" class="count">0</span>
+        </div>
+        <ul id="sessions-list" class="sessions-list">
+          <li class="empty">No open muse.ai tabs</li>
+        </ul>
+      </section>
+
+      <section class="card" id="quota-card">
+        <div class="section-head">
+          <h2>Usage Quota</h2>
+          <span id="quota-updated" class="muted">—</span>
+        </div>
+        <div id="quota-body" class="quota-body">Not synced yet</div>
+      </section>
+
+      <section class="actions">
+        <button id="btn-sync-quota" type="button" class="btn btn-primary">
+          Sync Quota
+        </button>
+        <button id="btn-focus" type="button" class="btn">Focus Tab</button>
+        <button id="btn-ping" type="button" class="btn">Test Ping</button>
+        <button id="btn-reconnect" type="button" class="btn">Reconnect</button>
+      </section>
+
+      <footer class="footer">
+        <span id="toast" class="toast" role="status" aria-live="polite"></span>
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
