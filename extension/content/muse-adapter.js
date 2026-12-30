@@ -102,6 +102,9 @@
   let lastWaitingSignal = false;
   let rafScheduled = false;
   let settleTimer = null;
+  let backgroundWatchTimer = null;
+  let backgroundWatchUntil = 0;
+  let lastTurnBeforeSnapshot = null;
 
   // --- DOM Helpers ---
 
@@ -622,6 +625,7 @@
         },
         "generating",
       );
+      ensureBackgroundTurnWatch(300000);
     } else if (!generatingNow && isGenerating) {
       // Debounce brief UI flickers before emitting turn.completed
       if (!settleTimer) {
@@ -629,38 +633,40 @@
           settleTimer = null;
           void (async () => {
             if (detectGenerating()) return;
-            isGenerating = false;
-            const reply = getLastAssistantText();
-            lastAssistantSnapshot = reply;
-            const tid = activeTurnId || `turn_${Date.now()}`;
-            activeTurnId = null;
-            await emitEvent(
-              {
-                type: "session.turn.completed",
-                session_id: currentSessionId,
-                turn_id: tid,
-                ...(reply ? { message: reply } : {}),
-                title: currentTitle,
-              },
-              "idle",
-            );
-            const { node } = getLastAssistantNode();
-            if (node) {
-              const media = await collectGeneratedMedia(node, { dedupe: true });
-              if (media.length > 0) {
-                try {
-                  await chrome.runtime.sendMessage({
-                    type: "muse_download_media",
-                    session_id: currentSessionId,
-                    media,
-                  });
-                } catch {
-                  // ignore
-                }
-              }
-            }
+            await finishActiveTurn();
           })();
         }, 650);
+      }
+    } else if (
+      !generatingNow &&
+      !isGenerating &&
+      lastTurnBeforeSnapshot &&
+      Date.now() < backgroundWatchUntil
+    ) {
+      // Fallback for fast turns that finished before a stop button was observed
+      const snap = getAssistantSnapshot();
+      const hasNew =
+        snap.text.length > 0 &&
+        (snap.count > lastTurnBeforeSnapshot.count ||
+          snap.text !== lastTurnBeforeSnapshot.text);
+      if (hasNew && !settleTimer) {
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          void (async () => {
+            if (detectGenerating() || isGenerating) return;
+            if (!lastTurnBeforeSnapshot) return;
+            const latest = getAssistantSnapshot();
+            if (
+              latest.text.length > 0 &&
+              (latest.count > lastTurnBeforeSnapshot.count ||
+                latest.text !== lastTurnBeforeSnapshot.text)
+            ) {
+              turnCounter += 1;
+              activeTurnId = activeTurnId || `turn_${Date.now()}_${turnCounter}`;
+              await finishActiveTurn();
+            }
+          })();
+        }, 1200);
       }
     }
 
@@ -681,6 +687,82 @@
 
     scanForAgentHudCommandBlocks();
     await scanSideChats();
+  }
+
+  async function finishActiveTurn() {
+    isGenerating = false;
+    lastTurnBeforeSnapshot = null;
+    stopBackgroundTurnWatch();
+
+    const { node } = getLastAssistantNode();
+    const fullReply = node ? extractCleanNodeText(node) : "";
+    lastAssistantSnapshot = fullReply
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, MAX_PREVIEW_CHARS);
+    const tid = activeTurnId || `turn_${Date.now()}`;
+    activeTurnId = null;
+
+    let files = [];
+    if (node) {
+      const media = await collectGeneratedMedia(node, { dedupe: true });
+      if (media.length > 0) {
+        try {
+          const dlResp = await chrome.runtime.sendMessage({
+            type: "muse_download_media",
+            session_id: currentSessionId,
+            media,
+          });
+          if (dlResp?.ok && Array.isArray(dlResp.files)) {
+            files = dlResp.files;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    await emitEvent(
+      {
+        type: "session.turn.completed",
+        session_id: currentSessionId,
+        turn_id: tid,
+        ...(fullReply ? { message: fullReply } : {}),
+        ...(files.length > 0 ? { files } : {}),
+        title: currentTitle,
+      },
+      "idle",
+    );
+  }
+
+  function stopBackgroundTurnWatch() {
+    if (backgroundWatchTimer) {
+      clearTimeout(backgroundWatchTimer);
+      backgroundWatchTimer = null;
+    }
+    backgroundWatchUntil = 0;
+  }
+
+  function ensureBackgroundTurnWatch(durationMs = 180000) {
+    // setTimeout-based watcher ensures background tabs still emit session.turn.completed
+    // even when Chrome throttles requestAnimationFrame.
+    backgroundWatchUntil = Math.max(backgroundWatchUntil, Date.now() + durationMs);
+    if (backgroundWatchTimer) return;
+
+    const tick = () => {
+      backgroundWatchTimer = null;
+      if (!isGenerating && !lastTurnBeforeSnapshot) {
+        backgroundWatchUntil = 0;
+        return;
+      }
+      if (!isGenerating && Date.now() >= backgroundWatchUntil) {
+        lastTurnBeforeSnapshot = null;
+        return;
+      }
+      void evaluateDomState();
+      backgroundWatchTimer = setTimeout(tick, 500);
+    };
+    backgroundWatchTimer = setTimeout(tick, 500);
   }
 
   function scheduleEvaluation() {
@@ -1052,57 +1134,6 @@
     };
   }
 
-  async function waitForAssistantReply(beforeSnapshot, timeoutMs) {
-    // Use setTimeout polling (never rAF) so background tabs still resolve cleanly.
-    const maxWaitMs = Math.max(
-      15000,
-      (typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 120000) - 4000,
-    );
-    const deadline = Date.now() + maxWaitMs;
-    const STABLE_DEBOUNCE_MS = 1500;
-    const POLL_MS = 300;
-
-    let sawNewReply = false;
-    let lastText = "";
-    let lastChangedAt = Date.now();
-
-    // Give Muse a brief moment to start the turn after submit
-    await sleep(400);
-
-    while (Date.now() < deadline) {
-      const snap = getAssistantSnapshot();
-      const generating = detectGenerating();
-
-      const hasNew =
-        snap.text.length > 0 &&
-        (snap.count > beforeSnapshot.count || snap.text !== beforeSnapshot.text);
-
-      if (hasNew) {
-        if (!sawNewReply || snap.text !== lastText) {
-          sawNewReply = true;
-          lastText = snap.text;
-          lastChangedAt = Date.now();
-        }
-      }
-
-      if (
-        sawNewReply &&
-        lastText.length > 0 &&
-        !generating &&
-        Date.now() - lastChangedAt >= STABLE_DEBOUNCE_MS
-      ) {
-        return { ok: true, reply: lastText };
-      }
-
-      await sleep(POLL_MS);
-    }
-
-    if (sawNewReply && lastText.length > 0) {
-      return { ok: true, reply: lastText };
-    }
-    return { ok: false, error: "Timed out waiting for Muse reply" };
-  }
-
   async function handleSendMessage(text, options = {}) {
     const messageText = String(text || "").trim();
     const attachments = Array.isArray(options.attachments) ? options.attachments : [];
@@ -1119,7 +1150,7 @@
       };
     }
 
-    const beforeSnapshot = options.require_reply ? getAssistantSnapshot() : null;
+    lastTurnBeforeSnapshot = getAssistantSnapshot();
 
     if (attachments.length > 0) {
       await attachFilesToPage(attachments, composer);
@@ -1156,49 +1187,14 @@
       }
     }
 
-    // Trigger evaluation shortly after submit
+    // Start background-safe turn watcher so session.turn.completed (with reply & files)
+    // fires asynchronously even in background tabs, while returning delivery ack immediately.
+    ensureBackgroundTurnWatch(300000);
     setTimeout(() => {
-      scheduleEvaluation();
+      void evaluateDomState();
     }, 250);
 
     await ensureSessionInitialized();
-
-    if (options.require_reply) {
-      const waited = await waitForAssistantReply(beforeSnapshot, options.timeout_ms);
-      if (!waited.ok) {
-        return {
-          ok: false,
-          session_id: currentSessionId || "",
-          error: waited.error || "Timed out waiting for reply",
-        };
-      }
-      isGenerating = false;
-      const tid = activeTurnId || `turn_${Date.now()}`;
-      activeTurnId = null;
-      lastAssistantSnapshot = waited.reply.replace(/\s+/g, " ").trim().slice(0, MAX_PREVIEW_CHARS);
-      await emitEvent(
-        {
-          type: "session.turn.completed",
-          session_id: currentSessionId,
-          turn_id: tid,
-          message: lastAssistantSnapshot,
-          title: currentTitle,
-        },
-        "idle",
-      );
-      const { node: replyNode } = getLastAssistantNode();
-      const media = replyNode
-        ? await collectGeneratedMedia(replyNode, { dedupe: false })
-        : [];
-      return {
-        ok: true,
-        session_id: currentSessionId,
-        title: currentTitle,
-        url: location.href,
-        reply: waited.reply,
-        ...(media.length > 0 ? { media } : {}),
-      };
-    }
 
     return {
       ok: true,
@@ -1677,8 +1673,6 @@
           }
           case "send_message": {
             const res = await handleSendMessage(message.text, {
-              require_reply: Boolean(message.require_reply),
-              timeout_ms: message.timeout_ms,
               attachments: Array.isArray(message.attachments) ? message.attachments : [],
             });
             sendResponse(res);
@@ -1686,8 +1680,6 @@
           }
           case "start_session": {
             const res = await handleStartSession(message.text, message.freshTab, {
-              require_reply: Boolean(message.require_reply),
-              timeout_ms: message.timeout_ms,
               attachments: Array.isArray(message.attachments) ? message.attachments : [],
             });
             sendResponse(res);

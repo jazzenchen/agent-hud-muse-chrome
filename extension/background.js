@@ -749,8 +749,6 @@ async function executeDownstreamCommand(cmd) {
         text: cmd.text || "",
         title: cmd.title || "",
         freshTab: false,
-        require_reply: Boolean(cmd.require_reply),
-        timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
         attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
       };
 
@@ -772,18 +770,11 @@ async function executeDownstreamCommand(cmd) {
         });
       }
 
-      const files =
-        resp.ok && Array.isArray(resp.media) && resp.media.length > 0
-          ? await downloadMediaDescriptors(resp.media, resp.session_id || cmd.session_id || "default")
-          : [];
-
       return {
         type: "command_result",
         id,
         ok: Boolean(resp.ok),
         session_id: resp.session_id || "",
-        ...(typeof resp.reply === "string" ? { reply: resp.reply } : {}),
-        ...(files.length > 0 ? { files } : {}),
         error: resp.ok ? undefined : resp.error || "start_session failed",
       };
     }
@@ -799,8 +790,6 @@ async function executeDownstreamCommand(cmd) {
         session_id: cmd.session_id || "",
         text: cmd.text || "",
         title: cmd.title || "",
-        require_reply: Boolean(cmd.require_reply),
-        timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
         attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
       });
 
@@ -823,18 +812,11 @@ async function executeDownstreamCommand(cmd) {
         });
       }
 
-      const files =
-        resp.ok && Array.isArray(resp.media) && resp.media.length > 0
-          ? await downloadMediaDescriptors(resp.media, resp.session_id || cmd.session_id || "default")
-          : [];
-
       return {
         type: "command_result",
         id,
         ok: Boolean(resp.ok),
         session_id: resp.session_id || cmd.session_id || "",
-        ...(typeof resp.reply === "string" ? { reply: resp.reply } : {}),
-        ...(files.length > 0 ? { files } : {}),
         error: resp.ok ? undefined : resp.error || `${action} failed`,
       };
     }
