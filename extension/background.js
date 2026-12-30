@@ -666,6 +666,23 @@ function waitForDownloadComplete(downloadId, timeoutMs = 30000) {
   });
 }
 
+function inferFileExtension(mime, kind) {
+  const map = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "application/pdf": "pdf",
+  };
+  const fromMime = map[(mime || "").toLowerCase().split(";")[0].trim()];
+  if (fromMime) return fromMime;
+  if (kind === "image") return "png";
+  if (kind === "video") return "mp4";
+  return "bin";
+}
+
 async function downloadMediaDescriptors(mediaList, sessionId) {
   if (!Array.isArray(mediaList) || mediaList.length === 0) {
     return [];
@@ -677,7 +694,10 @@ async function downloadMediaDescriptors(mediaList, sessionId) {
     if (!entry || typeof entry.url !== "string") continue;
     if (!/^(?:https?:|data:)/i.test(entry.url)) continue;
 
-    const safeName = sanitizePathSegment(entry.name, `media_${Date.now()}`);
+    let safeName = sanitizePathSegment(entry.name, `media_${Date.now()}`);
+    if (!/\.[a-zA-Z0-9]{1,6}$/.test(safeName)) {
+      safeName = `${safeName}.${inferFileExtension(entry.mime, entry.kind)}`;
+    }
     const relPath = `agent-hud/${AGENT_ID}/${safeSession}/${safeName}`;
 
     try {
@@ -687,10 +707,16 @@ async function downloadMediaDescriptors(mediaList, sessionId) {
         saveAs: false,
         conflictAction: "uniquify",
       });
-      if (typeof downloadId !== "number") continue;
+      if (typeof downloadId !== "number") {
+        console.warn("[agent-hud-muse] chrome.downloads.download returned no id for:", relPath);
+        continue;
+      }
 
       const outcome = await waitForDownloadComplete(downloadId, 30000);
-      if (!outcome.ok) continue;
+      if (!outcome.ok) {
+        console.warn("[agent-hud-muse] media download did not complete:", relPath, outcome.error);
+        continue;
+      }
 
       const [item] = await chrome.downloads.search({ id: downloadId });
       if (item?.filename) {
@@ -702,7 +728,7 @@ async function downloadMediaDescriptors(mediaList, sessionId) {
         });
       }
     } catch (err) {
-      console.warn("[agent-hud-muse] media download failed:", err);
+      console.warn("[agent-hud-muse] media download failed:", relPath, err);
     }
   }
 

@@ -239,48 +239,82 @@
     });
   }
 
-  async function resolveDownloadableUrl(rawUrl, fallbackMime) {
+  async function resolveDownloadableUrl(rawUrl, fallbackMime, { preferFetch = false } = {}) {
     if (!rawUrl) return null;
-    if (/^https?:/i.test(rawUrl) || /^data:/i.test(rawUrl)) {
+    if (/^data:/i.test(rawUrl)) {
       return { url: rawUrl, mime: fallbackMime || "" };
     }
-    if (/^blob:/i.test(rawUrl)) {
+    if (/^blob:/i.test(rawUrl) || (preferFetch && /^https?:/i.test(rawUrl))) {
       try {
-        const resp = await fetch(rawUrl);
-        if (!resp.ok) return null;
-        const blob = await resp.blob();
-        if (blob.size === 0 || blob.size > MAX_BLOB_DOWNLOAD_BYTES) return null;
-        const dataUrl = await blobToDataUrl(blob);
-        if (!dataUrl) return null;
-        return { url: dataUrl, mime: blob.type || fallbackMime || "" };
+        const resp = await fetch(rawUrl, { credentials: "include" });
+        if (resp.ok) {
+          const blob = await resp.blob();
+          if (blob.size > 0 && blob.size <= MAX_BLOB_DOWNLOAD_BYTES) {
+            const dataUrl = await blobToDataUrl(blob);
+            if (dataUrl) {
+              return { url: dataUrl, mime: blob.type || fallbackMime || "" };
+            }
+          }
+        }
       } catch {
-        return null;
+        // Fall through to raw https URL if CORS or fetch fails
       }
+      if (/^https?:/i.test(rawUrl)) {
+        return { url: rawUrl, mime: fallbackMime || "" };
+      }
+      return null;
+    }
+    if (/^https?:/i.test(rawUrl)) {
+      return { url: rawUrl, mime: fallbackMime || "" };
     }
     return null;
   }
 
-  async function collectGeneratedMedia(node, { dedupe = true } = {}) {
-    if (!node) return [];
+  function resolveTurnMediaContainer(node) {
+    if (!node) return null;
+    const parentTurn = node.closest?.(
+      "article, [data-testid*='turn' i], [data-testid*='message' i], [role='listitem']",
+    );
+    if (parentTurn && parentTurn !== document.body && parentTurn.tagName !== "MAIN") {
+      return parentTurn;
+    }
+    const p = node.parentElement;
+    if (
+      p &&
+      p !== document.body &&
+      p.tagName !== "MAIN" &&
+      p.getAttribute("role") !== "log" &&
+      p.getAttribute("role") !== "feed"
+    ) {
+      return p;
+    }
+    return node;
+  }
+
+  async function scanNodeForMedia(rootNode, { dedupe = true } = {}) {
+    if (!rootNode) return [];
     const results = [];
     const seenInNode = new Set();
     let idx = 0;
 
-    // 1. Generated <img> elements (naturalWidth/Height >= 128 or width >= 128, non-avatar/icon)
-    const imgs = [...node.querySelectorAll("img")].filter(
+    // 1. Generated <img> elements (naturalWidth/Height >= 128, width >= 128, or rendered rect >= 128x128)
+    const imgs = [...rootNode.querySelectorAll("img")].filter(
       (img) => !img.closest("[data-agenthud-cmd-bar='1']"),
     );
     for (const img of imgs) {
       const src = img.currentSrc || img.src || "";
       if (!src || seenInNode.has(src)) continue;
       if (dedupe && downloadedMediaUrls.has(src)) continue;
+      const rect = img.getBoundingClientRect();
       const bigEnough =
-        (img.naturalWidth >= 128 && img.naturalHeight >= 128) || img.width >= 128;
+        (img.naturalWidth >= 128 && img.naturalHeight >= 128) ||
+        img.width >= 128 ||
+        (rect.width >= 128 && rect.height >= 128);
       if (!bigEnough) continue;
       const meta = `${img.alt || ""} ${img.className || ""} ${src}`;
       if (/\b(?:avatar|favicon|emoji|profile-pic|user-icon)\b/i.test(meta)) continue;
 
-      const resolved = await resolveDownloadableUrl(src, "image/png");
+      const resolved = await resolveDownloadableUrl(src, "image/png", { preferFetch: true });
       if (!resolved) continue;
       seenInNode.add(src);
       downloadedMediaUrls.add(src);
@@ -295,7 +329,7 @@
     }
 
     // 2. Generated <video> / <video> source[src]
-    const videos = [...node.querySelectorAll("video")].filter(
+    const videos = [...rootNode.querySelectorAll("video")].filter(
       (v) => !v.closest("[data-agenthud-cmd-bar='1']"),
     );
     for (const video of videos) {
@@ -319,7 +353,7 @@
     }
 
     // 3. Explicit <a download> file links
-    const links = [...node.querySelectorAll("a[download][href]")].filter(
+    const links = [...rootNode.querySelectorAll("a[download][href]")].filter(
       (a) => !a.closest("[data-agenthud-cmd-bar='1']"),
     );
     for (const a of links) {
@@ -342,6 +376,17 @@
     }
 
     return results;
+  }
+
+  async function collectGeneratedMedia(node, { dedupe = true } = {}) {
+    if (!node) return [];
+    const direct = await scanNodeForMedia(node, { dedupe });
+    if (direct.length > 0) return direct;
+    const container = resolveTurnMediaContainer(node);
+    if (container && container !== node) {
+      return await scanNodeForMedia(container, { dedupe });
+    }
+    return [];
   }
 
   async function scanSideChats() {
@@ -705,7 +750,18 @@
 
     let files = [];
     if (node) {
-      const media = await collectGeneratedMedia(node, { dedupe: true });
+      const mediaRoot = resolveTurnMediaContainer(node) || node;
+      const hasIncompleteImg = [...mediaRoot.querySelectorAll("img")].some(
+        (img) => !img.complete,
+      );
+      if (hasIncompleteImg) {
+        await sleep(500);
+      }
+      let media = await collectGeneratedMedia(node, { dedupe: true });
+      if (media.length === 0 && !hasIncompleteImg) {
+        await sleep(500);
+        media = await collectGeneratedMedia(node, { dedupe: true });
+      }
       if (media.length > 0) {
         try {
           const dlResp = await chrome.runtime.sendMessage({
@@ -722,12 +778,14 @@
       }
     }
 
+    const messageText = fullReply || (files.length > 0 ? "(Generated media)" : "");
+
     await emitEvent(
       {
         type: "session.turn.completed",
         session_id: currentSessionId,
         turn_id: tid,
-        ...(fullReply ? { message: fullReply } : {}),
+        ...(messageText ? { message: messageText } : {}),
         ...(files.length > 0 ? { files } : {}),
         title: currentTitle,
       },
@@ -768,6 +826,13 @@
   function scheduleEvaluation() {
     if (rafScheduled) return;
     rafScheduled = true;
+    if (document.hidden) {
+      setTimeout(() => {
+        rafScheduled = false;
+        void evaluateDomState();
+      }, 120);
+      return;
+    }
     requestAnimationFrame(() => {
       rafScheduled = false;
       void evaluateDomState();
