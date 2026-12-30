@@ -496,34 +496,79 @@ async function findMuseTabs() {
   }
 }
 
-async function resolveTargetTab(sessionId) {
+function isLikelyLandingPage(tab, rec) {
+  const title = (rec?.title || tab?.title || "").trim();
+  return /Your Personal AI Agent from Meta|Sign in|Log in|登录|登入/i.test(title);
+}
+
+async function rankMuseTabs(sessionId) {
   const tabs = await findMuseTabs();
-  if (!tabs.length) return null;
-
-  if (sessionId) {
-    const sessions = await getSessionsMap();
-    for (const tab of tabs) {
-      const rec = sessions[String(tab.id)];
-      if (rec && rec.sessionId === sessionId) {
-        return tab;
-      }
-      if (tab.url && tab.url.includes(sessionId)) {
-        return tab;
-      }
-    }
-  }
-
-  // Prefer active tab in last focused window, else most recently updated tracked tab
-  const activeTab = tabs.find((t) => t.active);
-  if (activeTab) return activeTab;
+  if (!tabs.length) return [];
 
   const sessions = await getSessionsMap();
-  const sorted = [...tabs].sort((a, b) => {
-    const ta = sessions[String(a.id)]?.updatedAt || 0;
-    const tb = sessions[String(b.id)]?.updatedAt || 0;
-    return tb - ta;
+  const specificId = sessionId && sessionId !== "default" ? sessionId : "";
+
+  const scored = tabs.map((tab) => {
+    const rec = sessions[String(tab.id)] || null;
+    let score = 0;
+
+    if (specificId) {
+      if (rec && rec.sessionId === specificId) score += 1000;
+      else if (tab.url && tab.url.includes(specificId)) score += 900;
+    }
+
+    if (isLikelyLandingPage(tab, rec)) {
+      score -= 500;
+    } else {
+      score += 200;
+    }
+
+    const title = (rec?.title || tab.title || "").trim();
+    if (/^Chat\b|Muse/i.test(title) && !isLikelyLandingPage(tab, rec)) {
+      score += 100;
+    }
+    if (rec?.sessionId) score += 50;
+    if (tab.active) score += 25;
+
+    return { tab, score, updatedAt: rec?.updatedAt || 0 };
   });
-  return sorted[0] || tabs[0];
+
+  scored.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt);
+  return scored.map((entry) => entry.tab);
+}
+
+async function resolveTargetTab(sessionId) {
+  const ranked = await rankMuseTabs(sessionId);
+  return ranked[0] || null;
+}
+
+function isRetryableTabError(errorText) {
+  return /Could not find visible Muse message composer|Failed to (?:inject\/)?reach Muse tab|Empty response from Muse tab|No active generation/i.test(
+    String(errorText || ""),
+  );
+}
+
+async function dispatchAcrossMuseTabs(sessionId, payload) {
+  const ranked = await rankMuseTabs(sessionId);
+  if (!ranked.length) {
+    return {
+      tab: null,
+      resp: { ok: false, error: "No open Meta Muse tab found" },
+    };
+  }
+
+  let lastResult = { tab: ranked[0], resp: { ok: false, error: "No open Meta Muse tab found" } };
+  for (const tab of ranked) {
+    const resp = await sendTabCommand(tab.id, payload);
+    lastResult = { tab, resp };
+    if (resp?.ok) {
+      return lastResult;
+    }
+    if (!isRetryableTabError(resp?.error)) {
+      return lastResult;
+    }
+  }
+  return lastResult;
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 12000) {
@@ -695,26 +740,31 @@ async function executeDownstreamCommand(cmd) {
     }
 
     if (action === "start_session") {
-      let tab = await resolveTargetTab(cmd.session_id);
-      let createdNewTab = false;
-      if (!tab) {
-        tab = await chrome.tabs.create({ url: MUSE_ORIGIN, active: true });
-        createdNewTab = true;
-        await waitForTabComplete(tab.id);
-      }
-
-      const resp = await sendTabCommand(tab.id, {
+      const ranked = await rankMuseTabs(cmd.session_id);
+      let tab = null;
+      let resp = null;
+      const startPayload = {
         type: "muse_command",
         action: "start_session",
         text: cmd.text || "",
         title: cmd.title || "",
-        freshTab: createdNewTab,
+        freshTab: false,
         require_reply: Boolean(cmd.require_reply),
         timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
         attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
-      });
+      };
 
-      if (resp.ok && resp.session_id) {
+      if (ranked.length === 0) {
+        tab = await chrome.tabs.create({ url: MUSE_ORIGIN, active: true });
+        await waitForTabComplete(tab.id);
+        resp = await sendTabCommand(tab.id, { ...startPayload, freshTab: true });
+      } else {
+        const res = await dispatchAcrossMuseTabs(cmd.session_id, startPayload);
+        tab = res.tab;
+        resp = res.resp;
+      }
+
+      if (tab && resp.ok && resp.session_id) {
         await upsertSession(tab.id, {
           sessionId: resp.session_id,
           title: resp.title || cmd.title || tab.title || "Muse",
@@ -743,18 +793,7 @@ async function executeDownstreamCommand(cmd) {
       action === "interrupt" ||
       action === "sync_quota"
     ) {
-      const tab = await resolveTargetTab(cmd.session_id);
-      if (!tab) {
-        return {
-          type: "command_result",
-          id,
-          ok: false,
-          session_id: cmd.session_id || "",
-          error: "No open Meta Muse tab found",
-        };
-      }
-
-      const resp = await sendTabCommand(tab.id, {
+      const { tab, resp } = await dispatchAcrossMuseTabs(cmd.session_id, {
         type: "muse_command",
         action,
         session_id: cmd.session_id || "",
@@ -764,6 +803,16 @@ async function executeDownstreamCommand(cmd) {
         timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
         attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
       });
+
+      if (!tab) {
+        return {
+          type: "command_result",
+          id,
+          ok: false,
+          session_id: cmd.session_id || "",
+          error: "No open Meta Muse tab found",
+        };
+      }
 
       if (action === "sync_quota" && resp.ok && resp.quota) {
         await writeSessionStorage({ [STORAGE_KEYS.LAST_QUOTA]: resp.quota });
@@ -930,7 +979,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         const text = formatHudContextPrompt(res.result);
-        const tab = await resolveTargetTab(message.sessionId || "");
+        const { tab, resp: tabResp } = await dispatchAcrossMuseTabs(
+          message.sessionId || "",
+          {
+            type: "muse_command",
+            action: "inject_context",
+            text,
+          },
+        );
         if (!tab) {
           sendResponse({
             ok: true,
@@ -940,11 +996,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           });
           return;
         }
-        const tabResp = await sendTabCommand(tab.id, {
-          type: "muse_command",
-          action: "inject_context",
-          text,
-        });
         sendResponse({
           ok: true,
           injected: Boolean(tabResp?.ok),
