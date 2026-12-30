@@ -30,6 +30,8 @@ const CAPABILITIES = {
   focus: true,
   quota: true,
   hud_call: true,
+  files: true,
+  downloads: true,
 };
 
 const HUD_CALL_TIMEOUT_MS = 20000;
@@ -569,6 +571,99 @@ async function sendTabCommand(tabId, payload) {
   }
 }
 
+function sanitizePathSegment(raw, fallback) {
+  const cleaned = String(raw || "")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+/, "")
+    .replace(/_{2,}/g, "_")
+    .slice(0, 80);
+  return cleaned || fallback;
+}
+
+function waitForDownloadComplete(downloadId, timeoutMs = 30000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok, err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.downloads.onChanged.removeListener(onChanged);
+      resolve({ ok, error: err });
+    };
+
+    const onChanged = (delta) => {
+      if (delta.id !== downloadId) return;
+      if (delta.state?.current === "complete") {
+        finish(true, null);
+      } else if (delta.state?.current === "interrupted") {
+        finish(false, delta.error?.current || "Download interrupted");
+      }
+    };
+
+    const timer = setTimeout(() => {
+      finish(false, "Download timed out");
+    }, timeoutMs);
+
+    chrome.downloads.onChanged.addListener(onChanged);
+
+    void (async () => {
+      try {
+        const [item] = await chrome.downloads.search({ id: downloadId });
+        if (item?.state === "complete") {
+          finish(true, null);
+        } else if (item?.state === "interrupted") {
+          finish(false, item.error || "Download interrupted");
+        }
+      } catch {
+        // ignore; wait for onChanged or timeout
+      }
+    })();
+  });
+}
+
+async function downloadMediaDescriptors(mediaList, sessionId) {
+  if (!Array.isArray(mediaList) || mediaList.length === 0) {
+    return [];
+  }
+  const safeSession = sanitizePathSegment(sessionId, "default");
+  const downloaded = [];
+
+  for (const entry of mediaList.slice(0, 8)) {
+    if (!entry || typeof entry.url !== "string") continue;
+    if (!/^(?:https?:|data:)/i.test(entry.url)) continue;
+
+    const safeName = sanitizePathSegment(entry.name, `media_${Date.now()}`);
+    const relPath = `agent-hud/${AGENT_ID}/${safeSession}/${safeName}`;
+
+    try {
+      const downloadId = await chrome.downloads.download({
+        url: entry.url,
+        filename: relPath,
+        saveAs: false,
+        conflictAction: "uniquify",
+      });
+      if (typeof downloadId !== "number") continue;
+
+      const outcome = await waitForDownloadComplete(downloadId, 30000);
+      if (!outcome.ok) continue;
+
+      const [item] = await chrome.downloads.search({ id: downloadId });
+      if (item?.filename) {
+        downloaded.push({
+          path: item.filename,
+          name: safeName,
+          mime: item.mime || entry.mime || undefined,
+          kind: entry.kind || "file",
+        });
+      }
+    } catch (err) {
+      console.warn("[agent-hud-muse] media download failed:", err);
+    }
+  }
+
+  return downloaded;
+}
+
 async function executeDownstreamCommand(cmd) {
   const id = cmd.id || `cmd_${Date.now()}`;
   const action = cmd.action;
@@ -616,6 +711,7 @@ async function executeDownstreamCommand(cmd) {
         freshTab: createdNewTab,
         require_reply: Boolean(cmd.require_reply),
         timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
+        attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
       });
 
       if (resp.ok && resp.session_id) {
@@ -626,12 +722,18 @@ async function executeDownstreamCommand(cmd) {
         });
       }
 
+      const files =
+        resp.ok && Array.isArray(resp.media) && resp.media.length > 0
+          ? await downloadMediaDescriptors(resp.media, resp.session_id || cmd.session_id || "default")
+          : [];
+
       return {
         type: "command_result",
         id,
         ok: Boolean(resp.ok),
         session_id: resp.session_id || "",
         ...(typeof resp.reply === "string" ? { reply: resp.reply } : {}),
+        ...(files.length > 0 ? { files } : {}),
         error: resp.ok ? undefined : resp.error || "start_session failed",
       };
     }
@@ -660,6 +762,7 @@ async function executeDownstreamCommand(cmd) {
         title: cmd.title || "",
         require_reply: Boolean(cmd.require_reply),
         timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
+        attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
       });
 
       if (action === "sync_quota" && resp.ok && resp.quota) {
@@ -671,12 +774,18 @@ async function executeDownstreamCommand(cmd) {
         });
       }
 
+      const files =
+        resp.ok && Array.isArray(resp.media) && resp.media.length > 0
+          ? await downloadMediaDescriptors(resp.media, resp.session_id || cmd.session_id || "default")
+          : [];
+
       return {
         type: "command_result",
         id,
         ok: Boolean(resp.ok),
         session_id: resp.session_id || cmd.session_id || "",
         ...(typeof resp.reply === "string" ? { reply: resp.reply } : {}),
+        ...(files.length > 0 ? { files } : {}),
         error: resp.ok ? undefined : resp.error || `${action} failed`,
       };
     }
@@ -792,6 +901,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           quota: message.quota,
         });
         sendResponse({ ok: forwarded });
+        return;
+      }
+
+      if (message.type === "muse_download_media" && Array.isArray(message.media)) {
+        const files = await downloadMediaDescriptors(
+          message.media,
+          message.session_id || "default",
+        );
+        sendResponse({ ok: true, files });
         return;
       }
 

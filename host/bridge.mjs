@@ -28,6 +28,8 @@ const CAPABILITIES = {
   focus: true,
   quota: true,
   hud_call: true,
+  files: true,
+  downloads: true,
 };
 
 function loadExtensionIconDataUrl() {

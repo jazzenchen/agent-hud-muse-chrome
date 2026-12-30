@@ -9,7 +9,8 @@
     "tabs",
     "storage",
     "alarms",
-    "scripting"
+    "scripting",
+    "downloads"
   ],
   "host_permissions": [
     "https://muse.ai/*"
