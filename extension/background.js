@@ -328,6 +328,18 @@ async function handleNativeMessage(message, hostName) {
       });
       break;
     }
+    case "status": {
+      if (message.enabled !== undefined) {
+        await updateBridgeStatus({
+          nativeConnected: true,
+          hudConnected: true,
+          enabled: Boolean(message.enabled),
+          hostName,
+          lastError: null,
+        });
+      }
+      break;
+    }
     case "bridge_status": {
       const hudConnected = Boolean(message.hud_connected);
       await updateBridgeStatus({
@@ -425,9 +437,26 @@ async function sendTabCommand(tabId, payload) {
     const resp = await chrome.tabs.sendMessage(tabId, payload);
     return resp || { ok: false, error: "Empty response from Muse tab" };
   } catch (err) {
+    const msg = String(err?.message || err);
+    if (/Receiving end does not exist|Could not establish connection/i.test(msg)) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ["content/muse-adapter.js"],
+        });
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const retryResp = await chrome.tabs.sendMessage(tabId, payload);
+        return retryResp || { ok: false, error: "Empty response from Muse tab after inject" };
+      } catch (injectErr) {
+        return {
+          ok: false,
+          error: `Failed to inject/reach Muse tab ${tabId}: ${injectErr?.message || injectErr}`,
+        };
+      }
+    }
     return {
       ok: false,
-      error: `Failed to reach Muse tab ${tabId}: ${err?.message || err}`,
+      error: `Failed to reach Muse tab ${tabId}: ${msg}`,
     };
   }
 }

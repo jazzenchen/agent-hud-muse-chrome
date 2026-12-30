@@ -8,7 +8,8 @@
     "nativeMessaging",
     "tabs",
     "storage",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "https://muse.ai/*"
