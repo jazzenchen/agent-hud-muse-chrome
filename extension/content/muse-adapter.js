@@ -291,15 +291,243 @@
     return node;
   }
 
+  function getAllDocumentVideoSrcs() {
+    const srcs = new Set();
+    for (const v of document.querySelectorAll("video")) {
+      const sourceEl = v.querySelector("source[src]");
+      const src = v.currentSrc || v.src || sourceEl?.src || "";
+      if (src) srcs.add(src);
+    }
+    return srcs;
+  }
+
+  function hasVideoIndicatorInContainer(container) {
+    if (!container) return false;
+    const aria = container.getAttribute?.("aria-label") || "";
+    if (/Video duration:|视频时长|\bplay video\b|\bvideo\b/i.test(aria)) {
+      return true;
+    }
+    const text = (container.innerText || container.textContent || "").trim();
+    if (/Video duration:|视频时长/i.test(text)) {
+      return true;
+    }
+    for (const el of container.querySelectorAll("span, div, p, time, button")) {
+      const t = (el.innerText || el.textContent || "").trim();
+      if (/^\d{1,2}:\d{2}$/.test(t)) {
+        return true;
+      }
+      const elAria = el.getAttribute?.("aria-label") || "";
+      if (/Video duration:|视频时长|\bplay video\b/i.test(elAria)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findLazyVideoCards(rootNode) {
+    const cards = [];
+    const seenTriggers = new Set();
+    const imgs = [...rootNode.querySelectorAll("img")].filter(
+      (img) => !img.closest("[data-agenthud-cmd-bar='1']"),
+    );
+
+    for (const img of imgs) {
+      const rect = img.getBoundingClientRect();
+      const bigEnough =
+        (img.naturalWidth >= 64 && img.naturalHeight >= 64) ||
+        img.width >= 64 ||
+        (rect.width >= 64 && rect.height >= 64);
+      if (!bigEnough) continue;
+
+      // Walk up from img (up to 5 ancestors within rootNode) to find the video card & clickable trigger
+      let cardEl = null;
+      let triggerEl = img.closest("button, a, [role='button'], [tabindex='0']");
+      let cur = img.parentElement;
+      for (let depth = 0; depth < 5 && cur && rootNode.contains(cur); depth++) {
+        if (hasVideoIndicatorInContainer(cur)) {
+          cardEl = cur;
+          if (!triggerEl) {
+            triggerEl =
+              cur.matches?.("button, a, [role='button'], [tabindex='0']")
+                ? cur
+                : cur.querySelector("button, a, [role='button'], [tabindex='0']") || cur;
+          }
+          break;
+        }
+        cur = cur.parentElement;
+      }
+
+      if (cardEl && triggerEl && !seenTriggers.has(triggerEl)) {
+        seenTriggers.add(triggerEl);
+        cards.push({ triggerEl, cardEl, imgEl: img });
+      }
+    }
+    return cards;
+  }
+
+  function findLazyVideoUrlWithoutClick(cardEl) {
+    // 1. Check DOM attributes (href, data-*) inside the card for direct mp4/webm URLs
+    const nodes = [cardEl, ...cardEl.querySelectorAll("*")];
+    for (const el of nodes) {
+      for (const attr of el.attributes || []) {
+        if (attr.name === "href" || attr.name.startsWith("data-")) {
+          const match = String(attr.value || "").match(
+            /https?:\/\/[^\s"'<>]+\.(?:mp4|webm)(?:\?[^\s"'<>]*)?/i,
+          );
+          if (match && !downloadedMediaUrls.has(match[0])) {
+            const mime = /\.webm(?:\?|$)/i.test(match[0]) ? "video/webm" : "video/mp4";
+            return { url: match[0], mime };
+          }
+        }
+      }
+    }
+
+    // 2. Check recent PerformanceResourceTiming entries for video assets
+    try {
+      const entries = performance.getEntriesByType?.("resource") || [];
+      const now = performance.now();
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (!entry?.name) continue;
+        if (now - entry.startTime > 60000) break;
+        if (
+          /\.(?:mp4|webm)(?:\?|$)/i.test(entry.name) &&
+          !downloadedMediaUrls.has(entry.name)
+        ) {
+          const mime = /\.webm(?:\?|$)/i.test(entry.name) ? "video/webm" : "video/mp4";
+          return { url: entry.name, mime };
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return null;
+  }
+
+  function closeOpenedVideoOverlay(dialogsBefore) {
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    const dialogsNow = [
+      ...document.querySelectorAll("[role='dialog'], dialog, [aria-modal='true']"),
+    ].filter(isVisible);
+    if (dialogsNow.length > dialogsBefore) {
+      for (const dlg of dialogsNow) {
+        const closeBtn = dlg.querySelector(
+          'button[aria-label*="close" i], button[aria-label*="关闭"], button[data-testid*="close" i]',
+        );
+        if (closeBtn && isVisible(closeBtn)) {
+          closeBtn.click();
+          break;
+        }
+      }
+    }
+  }
+
+  async function revealLazyVideoUrl(triggerEl) {
+    const existingSrcs = getAllDocumentVideoSrcs();
+    const dialogsBefore = [
+      ...document.querySelectorAll("[role='dialog'], dialog, [aria-modal='true']"),
+    ].filter(isVisible).length;
+
+    try {
+      triggerEl.click();
+    } catch {
+      return null;
+    }
+
+    let found = null;
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      await sleep(150);
+      for (const v of document.querySelectorAll("video")) {
+        const sourceEl = v.querySelector("source[src]");
+        const src = v.currentSrc || v.src || sourceEl?.src || "";
+        if (!src) continue;
+        if (!existingSrcs.has(src) || existingSrcs.size === 0) {
+          found = { url: src, mime: sourceEl?.type || "video/mp4" };
+          break;
+        }
+      }
+      if (found) break;
+    }
+
+    closeOpenedVideoOverlay(dialogsBefore);
+    return found;
+  }
+
   async function scanNodeForMedia(rootNode, { dedupe = true } = {}) {
     if (!rootNode) return [];
     const results = [];
     const seenInNode = new Set();
+    const skipPosterImgs = new Set();
     let idx = 0;
 
-    // 1. Generated <img> elements (naturalWidth/Height >= 128, width >= 128, or rendered rect >= 128x128)
+    // 1. Direct <video> / <video> source[src]
+    const videos = [...rootNode.querySelectorAll("video")].filter(
+      (v) => !v.closest("[data-agenthud-cmd-bar='1']"),
+    );
+    for (const video of videos) {
+      const sourceEl = video.querySelector("source[src]");
+      const src = video.currentSrc || video.src || sourceEl?.src || "";
+      if (!src || seenInNode.has(src)) continue;
+      if (dedupe && downloadedMediaUrls.has(src)) continue;
+
+      const resolved = await resolveDownloadableUrl(src, sourceEl?.type || "video/mp4");
+      if (!resolved) continue;
+      seenInNode.add(src);
+      downloadedMediaUrls.add(src);
+      idx += 1;
+      const ext = inferExtensionFromMime(resolved.mime, "mp4");
+      results.push({
+        url: resolved.url,
+        name: `muse_video_${Date.now()}_${idx}.${ext}`,
+        mime: resolved.mime || "video/mp4",
+        kind: "video",
+      });
+    }
+
+    // 1b. Lazy video thumbnail cards (Muse renders poster <img> + "0:03" / "Video duration:" until clicked)
+    if (results.length === 0) {
+      const lazyCards = findLazyVideoCards(rootNode);
+      for (const card of lazyCards) {
+        let videoHit = findLazyVideoUrlWithoutClick(card.cardEl);
+        if (!videoHit) {
+          videoHit = await revealLazyVideoUrl(card.triggerEl);
+        }
+        if (!videoHit || !videoHit.url) continue;
+        if (seenInNode.has(videoHit.url)) continue;
+        if (dedupe && downloadedMediaUrls.has(videoHit.url)) continue;
+
+        const resolved = await resolveDownloadableUrl(
+          videoHit.url,
+          videoHit.mime || "video/mp4",
+        );
+        if (!resolved) continue;
+        seenInNode.add(videoHit.url);
+        downloadedMediaUrls.add(videoHit.url);
+        skipPosterImgs.add(card.imgEl);
+        idx += 1;
+        const ext = inferExtensionFromMime(resolved.mime, "mp4");
+        results.push({
+          url: resolved.url,
+          name: `muse_video_${Date.now()}_${idx}.${ext}`,
+          mime: resolved.mime || "video/mp4",
+          kind: "video",
+        });
+      }
+    }
+
+    // 2. Generated <img> elements (naturalWidth/Height >= 128, width >= 128, or rendered rect >= 128x128)
     const imgs = [...rootNode.querySelectorAll("img")].filter(
-      (img) => !img.closest("[data-agenthud-cmd-bar='1']"),
+      (img) => !img.closest("[data-agenthud-cmd-bar='1']") && !skipPosterImgs.has(img),
     );
     for (const img of imgs) {
       const src = img.currentSrc || img.src || "";
@@ -325,30 +553,6 @@
         name: `muse_image_${Date.now()}_${idx}.${ext}`,
         mime: resolved.mime || "image/png",
         kind: "image",
-      });
-    }
-
-    // 2. Generated <video> / <video> source[src]
-    const videos = [...rootNode.querySelectorAll("video")].filter(
-      (v) => !v.closest("[data-agenthud-cmd-bar='1']"),
-    );
-    for (const video of videos) {
-      const sourceEl = video.querySelector("source[src]");
-      const src = video.currentSrc || video.src || sourceEl?.src || "";
-      if (!src || seenInNode.has(src)) continue;
-      if (dedupe && downloadedMediaUrls.has(src)) continue;
-
-      const resolved = await resolveDownloadableUrl(src, sourceEl?.type || "video/mp4");
-      if (!resolved) continue;
-      seenInNode.add(src);
-      downloadedMediaUrls.add(src);
-      idx += 1;
-      const ext = inferExtensionFromMime(resolved.mime, "mp4");
-      results.push({
-        url: resolved.url,
-        name: `muse_video_${Date.now()}_${idx}.${ext}`,
-        mime: resolved.mime || "video/mp4",
-        kind: "video",
       });
     }
 
