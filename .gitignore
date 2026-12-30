@@ -1,4 +1,22 @@
+# OS & editor files
 .DS_Store
+.vscode/
+.idea/
+
+# Dependencies & generated launchers
 node_modules/
 host/run-bridge.sh
+host/run-bridge.cmd
+
+# Private keys, secrets & packages
+*.pem
+*.key
+*.crx
+*.zip
+.env
+.env.*
+
+# Runtime logs, sockets & temp files
 *.log
+*.sock
+tmp/
