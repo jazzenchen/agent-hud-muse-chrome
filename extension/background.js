@@ -35,6 +35,7 @@ const STORAGE_KEYS = {
   STATUS: "bridgeStatus",
   SESSIONS: "museSessions",
   LAST_QUOTA: "lastQuota",
+  ICON_DATA_URL: "iconDataUrl",
 };
 
 /** Live non-serializable Chrome Native Messaging Port handle. */
@@ -49,11 +50,35 @@ function detectBrowserName() {
   return "Chromium";
 }
 
-function buildHelloPayload() {
+async function loadIconDataUrl() {
+  const cached = await readSessionStorage(STORAGE_KEYS.ICON_DATA_URL, null);
+  if (typeof cached === "string" && cached.startsWith("data:image/png;base64,")) {
+    return cached;
+  }
+  try {
+    const resp = await fetch(chrome.runtime.getURL("icons/icon-48.png"));
+    if (!resp.ok) return undefined;
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < buf.length; i++) {
+      binary += String.fromCharCode(buf[i]);
+    }
+    const dataUrl = `data:image/png;base64,${btoa(binary)}`;
+    await writeSessionStorage({ [STORAGE_KEYS.ICON_DATA_URL]: dataUrl });
+    return dataUrl;
+  } catch (err) {
+    console.warn("[agent-hud-muse] failed to load icon-48.png:", err);
+    return undefined;
+  }
+}
+
+async function buildHelloPayload() {
+  const icon = await loadIconDataUrl();
   return {
     type: "hello",
     agent_id: AGENT_ID,
     name: AGENT_NAME,
+    ...(icon ? { icon } : {}),
     version: PROTOCOL_VERSION,
     browser: detectBrowserName(),
     extension_id: chrome.runtime.id,
@@ -214,7 +239,7 @@ async function connectToHost(hostName, allowFallback) {
 
     if (hostName === PRIMARY_HOST_NAME) {
       // Built-in Agent HUD relay expects protocol v1 `hello` immediately.
-      sendToNative(buildHelloPayload());
+      sendToNative(await buildHelloPayload());
     } else {
       // Standalone Node bridge handles `hello` itself and responds to `ping`.
       sendToNative({ type: "ping", ts: Date.now() });
@@ -673,7 +698,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const current = await getBridgeStatus();
         if (ok) {
           if (current.hostName === PRIMARY_HOST_NAME) {
-            sendToNative(buildHelloPayload());
+            sendToNative(await buildHelloPayload());
           } else {
             sendToNative({ type: "ping", ts: Date.now() });
           }

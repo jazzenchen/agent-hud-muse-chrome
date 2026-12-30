@@ -13,10 +13,13 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 
 const AGENT_ID = "custom-muse";
 const AGENT_NAME = "Muse";
+const EXTENSION_ID = "fhbefaecagbbaejnpobgiclkadmmmcfa";
+const BROWSER_NAME = "Chrome";
 const PROTOCOL_VERSION = 1;
 const CAPABILITIES = {
   send: true,
@@ -25,6 +28,22 @@ const CAPABILITIES = {
   focus: true,
   quota: true,
 };
+
+function loadExtensionIconDataUrl() {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const iconPath = path.resolve(here, "../extension/icons/icon-48.png");
+    const bytes = fs.readFileSync(iconPath);
+    if (bytes.length > 0 && bytes.length <= 32 * 1024) {
+      return `data:image/png;base64,${bytes.toString("base64")}`;
+    }
+  } catch {
+    // optional
+  }
+  return undefined;
+}
+
+const AGENT_ICON = loadExtensionIconDataUrl();
 
 const HOME = os.homedir();
 const CTL_DIR = path.join(HOME, ".agent-hud", "bridges");
@@ -214,7 +233,10 @@ function connectHudSocket() {
       type: "hello",
       agent_id: AGENT_ID,
       name: AGENT_NAME,
+      ...(AGENT_ICON ? { icon: AGENT_ICON } : {}),
       version: PROTOCOL_VERSION,
+      browser: BROWSER_NAME,
+      extension_id: EXTENSION_ID,
       capabilities: CAPABILITIES,
     });
     sendStatusToExtension(null);
