@@ -421,6 +421,9 @@ function startCtlServer() {
         if (req.type === "command") {
           const id = req.id || `ctl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           const cmd = { ...req, id };
+          const waitMs = req.require_reply
+            ? Math.max(CMD_TIMEOUT_MS, (typeof req.timeout_ms === "number" ? req.timeout_ms : 120000) + 5000)
+            : CMD_TIMEOUT_MS;
           const timer = setTimeout(() => {
             pendingCtlCommands.delete(id);
             try {
@@ -435,7 +438,7 @@ function startCtlServer() {
             } catch {
               // ignore
             }
-          }, CMD_TIMEOUT_MS);
+          }, waitMs);
 
           pendingCtlCommands.set(id, { socket: client, timer });
           client.on("close", () => {

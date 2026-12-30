@@ -614,6 +614,8 @@ async function executeDownstreamCommand(cmd) {
         text: cmd.text || "",
         title: cmd.title || "",
         freshTab: createdNewTab,
+        require_reply: Boolean(cmd.require_reply),
+        timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
       });
 
       if (resp.ok && resp.session_id) {
@@ -629,6 +631,7 @@ async function executeDownstreamCommand(cmd) {
         id,
         ok: Boolean(resp.ok),
         session_id: resp.session_id || "",
+        ...(typeof resp.reply === "string" ? { reply: resp.reply } : {}),
         error: resp.ok ? undefined : resp.error || "start_session failed",
       };
     }
@@ -655,6 +658,8 @@ async function executeDownstreamCommand(cmd) {
         session_id: cmd.session_id || "",
         text: cmd.text || "",
         title: cmd.title || "",
+        require_reply: Boolean(cmd.require_reply),
+        timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : undefined,
       });
 
       if (action === "sync_quota" && resp.ok && resp.quota) {
@@ -671,6 +676,7 @@ async function executeDownstreamCommand(cmd) {
         id,
         ok: Boolean(resp.ok),
         session_id: resp.session_id || cmd.session_id || "",
+        ...(typeof resp.reply === "string" ? { reply: resp.reply } : {}),
         error: resp.ok ? undefined : resp.error || `${action} failed`,
       };
     }

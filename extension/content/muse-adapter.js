@@ -84,6 +84,7 @@
   };
 
   const MAX_PREVIEW_CHARS = 800;
+  const MAX_REPLY_CHARS = 64000;
 
   // --- Local Tab Session State ---
   const tabNonce = Math.random().toString(36).slice(2, 10);
@@ -177,7 +178,19 @@
     return docTitle || "Meta Muse";
   }
 
-  function getLastAssistantText() {
+  function extractCleanNodeText(node) {
+    if (!node) return "";
+    // Clone and strip any injected Agent HUD confirmation bars before reading text
+    const clone = node.cloneNode(true);
+    const bars = clone.querySelectorAll("[data-agenthud-cmd-bar='1']");
+    for (const bar of bars) {
+      bar.remove();
+    }
+    const raw = (clone.innerText || clone.textContent || "").trim();
+    return raw.slice(0, MAX_REPLY_CHARS);
+  }
+
+  function getAssistantSnapshot() {
     for (const sel of SELECTORS.assistantMessages) {
       let nodes;
       try {
@@ -187,15 +200,17 @@
       }
       if (nodes.length > 0) {
         const last = nodes[nodes.length - 1];
-        const text = (last.innerText || last.textContent || "")
-          .replace(/\s+/g, " ")
-          .trim();
-        if (text) {
-          return text.slice(0, MAX_PREVIEW_CHARS);
-        }
+        const text = extractCleanNodeText(last);
+        return { count: nodes.length, text };
       }
     }
-    return "";
+    return { count: 0, text: "" };
+  }
+
+  function getLastAssistantText() {
+    const snap = getAssistantSnapshot();
+    if (!snap.text) return "";
+    return snap.text.replace(/\s+/g, " ").trim().slice(0, MAX_PREVIEW_CHARS);
   }
 
   function getLastUserText() {
@@ -763,7 +778,58 @@
     };
   }
 
-  async function handleSendMessage(text) {
+  async function waitForAssistantReply(beforeSnapshot, timeoutMs) {
+    // Use setTimeout polling (never rAF) so background tabs still resolve cleanly.
+    const maxWaitMs = Math.max(
+      15000,
+      (typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : 120000) - 4000,
+    );
+    const deadline = Date.now() + maxWaitMs;
+    const STABLE_DEBOUNCE_MS = 1500;
+    const POLL_MS = 300;
+
+    let sawNewReply = false;
+    let lastText = "";
+    let lastChangedAt = Date.now();
+
+    // Give Muse a brief moment to start the turn after submit
+    await sleep(400);
+
+    while (Date.now() < deadline) {
+      const snap = getAssistantSnapshot();
+      const generating = detectGenerating();
+
+      const hasNew =
+        snap.text.length > 0 &&
+        (snap.count > beforeSnapshot.count || snap.text !== beforeSnapshot.text);
+
+      if (hasNew) {
+        if (!sawNewReply || snap.text !== lastText) {
+          sawNewReply = true;
+          lastText = snap.text;
+          lastChangedAt = Date.now();
+        }
+      }
+
+      if (
+        sawNewReply &&
+        lastText.length > 0 &&
+        !generating &&
+        Date.now() - lastChangedAt >= STABLE_DEBOUNCE_MS
+      ) {
+        return { ok: true, reply: lastText };
+      }
+
+      await sleep(POLL_MS);
+    }
+
+    if (sawNewReply && lastText.length > 0) {
+      return { ok: true, reply: lastText };
+    }
+    return { ok: false, error: "Timed out waiting for Muse reply" };
+  }
+
+  async function handleSendMessage(text, options = {}) {
     const messageText = String(text || "").trim();
     if (!messageText) {
       return { ok: false, session_id: currentSessionId || "", error: "Empty message text" };
@@ -777,6 +843,8 @@
         error: "Could not find visible Muse message composer",
       };
     }
+
+    const beforeSnapshot = options.require_reply ? getAssistantSnapshot() : null;
 
     lastPromptText = messageText.slice(0, MAX_PREVIEW_CHARS);
     setNativeInputValue(composer, messageText);
@@ -813,6 +881,39 @@
     }, 250);
 
     await ensureSessionInitialized();
+
+    if (options.require_reply) {
+      const waited = await waitForAssistantReply(beforeSnapshot, options.timeout_ms);
+      if (!waited.ok) {
+        return {
+          ok: false,
+          session_id: currentSessionId || "",
+          error: waited.error || "Timed out waiting for reply",
+        };
+      }
+      isGenerating = false;
+      const tid = activeTurnId || `turn_${Date.now()}`;
+      activeTurnId = null;
+      lastAssistantSnapshot = waited.reply.replace(/\s+/g, " ").trim().slice(0, MAX_PREVIEW_CHARS);
+      await emitEvent(
+        {
+          type: "session.turn.completed",
+          session_id: currentSessionId,
+          turn_id: tid,
+          message: lastAssistantSnapshot,
+          title: currentTitle,
+        },
+        "idle",
+      );
+      return {
+        ok: true,
+        session_id: currentSessionId,
+        title: currentTitle,
+        url: location.href,
+        reply: waited.reply,
+      };
+    }
+
     return {
       ok: true,
       session_id: currentSessionId,
@@ -821,7 +922,7 @@
     };
   }
 
-  async function handleStartSession(text, freshTab) {
+  async function handleStartSession(text, freshTab, options = {}) {
     if (!freshTab) {
       const newChatBtn = queryFirstVisible(SELECTORS.newChat);
       if (newChatBtn) {
@@ -837,7 +938,7 @@
     await ensureSessionInitialized();
 
     if (text && String(text).trim()) {
-      return await handleSendMessage(text);
+      return await handleSendMessage(text, options);
     }
 
     return {
@@ -1286,12 +1387,18 @@
             return;
           }
           case "send_message": {
-            const res = await handleSendMessage(message.text);
+            const res = await handleSendMessage(message.text, {
+              require_reply: Boolean(message.require_reply),
+              timeout_ms: message.timeout_ms,
+            });
             sendResponse(res);
             return;
           }
           case "start_session": {
-            const res = await handleStartSession(message.text, message.freshTab);
+            const res = await handleStartSession(message.text, message.freshTab, {
+              require_reply: Boolean(message.require_reply),
+              timeout_ms: message.timeout_ms,
+            });
             sendResponse(res);
             return;
           }
