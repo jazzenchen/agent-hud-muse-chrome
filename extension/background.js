@@ -1,20 +1,35 @@
 /**
  * Agent HUD for Meta Muse — MV3 Service Worker
  *
- * Bridges Meta Muse content scripts (`https://muse.ai/*`) with the local
- * Chrome Native Messaging host (`app.agenthud.muse`).
+ * Bridges Meta Muse content scripts (`https://muse.ai/*`) with Agent HUD:
+ * 1. Primary (zero-config): connects to Agent HUD's built-in unified Native Messaging host
+ *    `app.agenthud.bridge` and sends protocol v1 `hello` for auto-discovery.
+ * 2. Fallback (legacy): if `app.agenthud.bridge` is unavailable, falls back to the standalone
+ *    `app.agenthud.muse` Node.js bridge (`scripts/install.sh`).
  *
  * MV3 rules:
- * - State is persisted in `chrome.storage.session` (survives SW sleep/restart).
+ * - Persistent state is stored in `chrome.storage.session` (survives SW sleep/restart).
  * - Timers use `chrome.alarms` instead of `setTimeout`/`setInterval`.
- * - Strictly `async`/`await` (no `.then()` chains).
+ * - Strictly `async`/`await` (no promise `.then` chains).
  */
 
-const NATIVE_HOST_NAME = "app.agenthud.muse";
+const PRIMARY_HOST_NAME = "app.agenthud.bridge";
+const FALLBACK_HOST_NAME = "app.agenthud.muse";
 const ALARM_RECONNECT = "muse-native-reconnect";
 const ALARM_HEALTH = "muse-native-health";
 const MUSE_ORIGIN = "https://muse.ai/";
 const MUSE_URL_PATTERN = "https://muse.ai/*";
+
+const AGENT_ID = "custom-muse";
+const AGENT_NAME = "Muse";
+const PROTOCOL_VERSION = 1;
+const CAPABILITIES = {
+  send: true,
+  start: true,
+  interrupt: true,
+  focus: true,
+  quota: true,
+};
 
 const STORAGE_KEYS = {
   STATUS: "bridgeStatus",
@@ -24,6 +39,27 @@ const STORAGE_KEYS = {
 
 /** Live non-serializable Chrome Native Messaging Port handle. */
 let nativePort = null;
+
+function detectBrowserName() {
+  const ua = globalThis.navigator?.userAgent || "";
+  if (/Edg\//i.test(ua)) return "Edge";
+  if (/OPR\//i.test(ua)) return "Opera";
+  if (/Brave/i.test(ua)) return "Brave";
+  if (/Chrome\//i.test(ua)) return "Chrome";
+  return "Chromium";
+}
+
+function buildHelloPayload() {
+  return {
+    type: "hello",
+    agent_id: AGENT_ID,
+    name: AGENT_NAME,
+    version: PROTOCOL_VERSION,
+    browser: detectBrowserName(),
+    extension_id: chrome.runtime.id,
+    capabilities: CAPABILITIES,
+  };
+}
 
 async function readSessionStorage(key, fallback) {
   try {
@@ -47,6 +83,8 @@ async function getBridgeStatus() {
   return await readSessionStorage(STORAGE_KEYS.STATUS, {
     nativeConnected: false,
     hudConnected: false,
+    enabled: false,
+    hostName: null,
     fallbackMode: false,
     socketPath: null,
     lastError: null,
@@ -69,9 +107,12 @@ async function updateBridgeStatus(partial) {
 
 async function refreshBadge(status) {
   try {
-    if (status.nativeConnected && status.hudConnected) {
+    if (status.nativeConnected && status.hudConnected && status.enabled) {
       await chrome.action.setBadgeText({ text: "ON" });
       await chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
+    } else if (status.nativeConnected && status.hudConnected && !status.enabled) {
+      await chrome.action.setBadgeText({ text: "NEW" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#38bdf8" });
     } else if (status.nativeConnected) {
       await chrome.action.setBadgeText({ text: "HK" });
       await chrome.action.setBadgeBackgroundColor({ color: "#f59e0b" });
@@ -131,6 +172,71 @@ async function ensureHealthAlarm() {
   }
 }
 
+async function connectToHost(hostName, allowFallback) {
+  try {
+    const port = chrome.runtime.connectNative(hostName);
+    nativePort = port;
+    let receivedAnyMessage = false;
+
+    port.onMessage.addListener((message) => {
+      receivedAnyMessage = true;
+      void handleNativeMessage(message, hostName);
+    });
+
+    port.onDisconnect.addListener(() => {
+      const errMsg = chrome.runtime.lastError?.message || "Native host disconnected";
+      if (nativePort === port) {
+        nativePort = null;
+      }
+      void (async () => {
+        if (allowFallback && hostName === PRIMARY_HOST_NAME && !receivedAnyMessage) {
+          // Built-in Agent HUD host not installed/running; fall back to standalone host.
+          await connectToHost(FALLBACK_HOST_NAME, false);
+          return;
+        }
+        await updateBridgeStatus({
+          nativeConnected: false,
+          hudConnected: false,
+          enabled: false,
+          hostName: null,
+          lastError: errMsg,
+        });
+        await scheduleReconnect(0.25);
+      })();
+    });
+
+    await chrome.alarms.clear(ALARM_RECONNECT);
+    await updateBridgeStatus({
+      nativeConnected: true,
+      hostName,
+      lastError: null,
+    });
+
+    if (hostName === PRIMARY_HOST_NAME) {
+      // Built-in Agent HUD relay expects protocol v1 `hello` immediately.
+      sendToNative(buildHelloPayload());
+    } else {
+      // Standalone Node bridge handles `hello` itself and responds to `ping`.
+      sendToNative({ type: "ping", ts: Date.now() });
+    }
+    return true;
+  } catch (err) {
+    nativePort = null;
+    if (allowFallback && hostName === PRIMARY_HOST_NAME) {
+      return await connectToHost(FALLBACK_HOST_NAME, false);
+    }
+    await updateBridgeStatus({
+      nativeConnected: false,
+      hudConnected: false,
+      enabled: false,
+      hostName: null,
+      lastError: String(err?.message || err),
+    });
+    await scheduleReconnect(0.25);
+    return false;
+  }
+}
+
 async function ensureNativeConnection(force = false) {
   if (nativePort && !force) {
     return true;
@@ -144,48 +250,7 @@ async function ensureNativeConnection(force = false) {
     nativePort = null;
   }
 
-  try {
-    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-    nativePort = port;
-
-    port.onMessage.addListener((message) => {
-      void handleNativeMessage(message);
-    });
-
-    port.onDisconnect.addListener(() => {
-      const errMsg = chrome.runtime.lastError?.message || "Native host disconnected";
-      if (nativePort === port) {
-        nativePort = null;
-      }
-      void (async () => {
-        await updateBridgeStatus({
-          nativeConnected: false,
-          hudConnected: false,
-          lastError: errMsg,
-        });
-        await scheduleReconnect(0.25);
-      })();
-    });
-
-    await chrome.alarms.clear(ALARM_RECONNECT);
-    await updateBridgeStatus({
-      nativeConnected: true,
-      lastError: null,
-    });
-
-    // Ask native host for current HUD connection state
-    sendToNative({ type: "ping", ts: Date.now() });
-    return true;
-  } catch (err) {
-    nativePort = null;
-    await updateBridgeStatus({
-      nativeConnected: false,
-      hudConnected: false,
-      lastError: String(err?.message || err),
-    });
-    await scheduleReconnect(0.25);
-    return false;
-  }
+  return await connectToHost(PRIMARY_HOST_NAME, true);
 }
 
 function sendToNative(payload) {
@@ -202,6 +267,8 @@ function sendToNative(payload) {
       await updateBridgeStatus({
         nativeConnected: false,
         hudConnected: false,
+        enabled: false,
+        hostName: null,
         lastError: String(err?.message || err),
       });
       await scheduleReconnect(0.25);
@@ -218,14 +285,31 @@ async function sendUpstream(payload) {
   return sendToNative(payload);
 }
 
-async function handleNativeMessage(message) {
+async function handleNativeMessage(message, hostName) {
   if (!message || typeof message !== "object") return;
 
   switch (message.type) {
-    case "bridge_status": {
+    case "hello_ack": {
+      const ok = Boolean(message.ok);
+      const enabled = message.enabled !== undefined ? Boolean(message.enabled) : ok;
       await updateBridgeStatus({
         nativeConnected: true,
-        hudConnected: Boolean(message.hud_connected),
+        hudConnected: ok,
+        enabled,
+        hostName,
+        fallbackMode: false,
+        lastPingAt: Date.now(),
+        lastError: ok ? null : message.error || "Handshake rejected by Agent HUD",
+      });
+      break;
+    }
+    case "bridge_status": {
+      const hudConnected = Boolean(message.hud_connected);
+      await updateBridgeStatus({
+        nativeConnected: true,
+        hudConnected,
+        enabled: message.enabled !== undefined ? Boolean(message.enabled) : hudConnected,
+        hostName,
         fallbackMode: Boolean(message.fallback_mode),
         socketPath: message.socket_path || null,
         lastError: message.error || null,
@@ -233,9 +317,12 @@ async function handleNativeMessage(message) {
       break;
     }
     case "pong": {
+      const hudConnected = Boolean(message.hud_connected);
       await updateBridgeStatus({
         nativeConnected: true,
-        hudConnected: Boolean(message.hud_connected),
+        hudConnected,
+        enabled: message.enabled !== undefined ? Boolean(message.enabled) : hudConnected,
+        hostName,
         fallbackMode: Boolean(message.fallback_mode),
         socketPath: message.socket_path || null,
         lastPingAt: Date.now(),
@@ -463,8 +550,9 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   void (async () => {
     if (alarm.name === ALARM_RECONNECT || alarm.name === ALARM_HEALTH) {
+      const status = await getBridgeStatus();
       await ensureNativeConnection(false);
-      if (nativePort) {
+      if (nativePort && status.hostName === FALLBACK_HOST_NAME) {
         sendToNative({ type: "ping", ts: Date.now() });
       }
     }
@@ -582,8 +670,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (message.type === "popup_ping") {
         const ok = await ensureNativeConnection(false);
+        const current = await getBridgeStatus();
         if (ok) {
-          sendToNative({ type: "ping", ts: Date.now() });
+          if (current.hostName === PRIMARY_HOST_NAME) {
+            sendToNative(buildHelloPayload());
+          } else {
+            sendToNative({ type: "ping", ts: Date.now() });
+          }
         }
         const status = await getBridgeStatus();
         sendResponse({ ok, status });

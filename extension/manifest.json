@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Agent HUD for Meta Muse",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApsjhtiTyJe7/wOoZ5BzXT6HiKcq4CIHkGlbFr9UkeqYxw5fPEB6XDCxRXK3bkEmsXmvdm44S4FzYffJL/GF2/VjjRWzs7TT+GygEPpsHAp1sCp2bp8ME2R+p207aBLgl+O4nJFsDzHQ1g7zntJlL1YiX70wCAp4H6pcm0hxps3B2MIh91S8DCG5ta4LFuokEhV/a037t5DqIdxu+obARNZ2eJ2OVfEGP/CRgHt1MXGoUNV1JBbMevWLjMWowHJ0vtPnoJa1tfc9atTh7f28gTG1n48c+7fPqyI11+BHIuO9SWVsHz0uQZT2XxwIGiCOF0RdPEwx3gpl63DdoPD9YAwIDAQAB",
   "description": "Connect Meta Muse (muse.ai) tabs to Agent HUD via Native Messaging for live session tracking, remote prompting, and quota sync.",
   "permissions": [
     "nativeMessaging",

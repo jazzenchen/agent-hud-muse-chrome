@@ -1,8 +1,27 @@
-# Agent HUD for Meta Muse (Chrome Extension + Native Bridge)
+# Agent HUD for Meta Muse (Chrome Extension)
 
-将 [Meta Muse](https://muse.ai/) 浏览器标签页以**无端口、原生消息（Native Messaging）**方式接入 Agent HUD 标准插件体系（`custom-muse`）：实时同步会话与轮次状态、支持从 Agent HUD 远程发消息/新开对话/中断/聚焦标签页，并支持同步 Muse 周限额与额外额度。
+将 [Meta Muse](https://muse.ai/) 浏览器标签页以**零配置、无端口、原生消息（Native Messaging）**方式接入 Agent HUD 标准插件体系（`custom-muse`）：安装扩展后自动向 Agent HUD 上报，在 **Settings → Experimental → Custom agents** 中一键启用，即可实时同步会话与轮次状态、远程发消息/新开对话/中断/聚焦标签页，并同步 Muse 周限额与额外额度。
 
-Connects [Meta Muse](https://muse.ai/) browser tabs to Agent HUD's standard `custom-muse` plugin system (port-free, via Chrome Native Messaging + Unix domain socket): live session/turn reporting, remote control (`send_message`, `start_session`, `interrupt`, `focus`), and on-demand Muse usage quota sync.
+Connects [Meta Muse](https://muse.ai/) browser tabs to Agent HUD's standard `custom-muse` plugin system with **zero-config auto-discovery** (no terminal script and no Node.js required when using Agent HUD's built-in `app.agenthud.bridge` host): live session/turn reporting, remote control (`send_message`, `start_session`, `interrupt`, `focus`), and on-demand Muse usage quota sync.
+
+Fixed Chrome Extension ID: `fhbefaecagbbaejnpobgiclkadmmmcfa`
+
+---
+
+## 零配置安装 / Zero-Config Quick Install (Recommended)
+
+### 1. 在 Chrome 加载扩展 / Load Unpacked Extension
+
+1. 打开 `chrome://extensions`（Open `chrome://extensions`）。
+2. 开启右上角 **开发者模式**（Enable **Developer mode**）。
+3. 点击 **加载已解压的扩展程序**（Click **Load unpacked**），选择本仓库的 `extension/` 目录。
+4. 扩展内置固定公钥（ID：`fhbefaecagbbaejnpobgiclkadmmmcfa`），会自动连接 Agent HUD 内置原生宿主 `app.agenthud.bridge`。
+
+### 2. 在 Agent HUD 中一键启用 / One-Click Enable in Agent HUD
+
+1. 打开 Agent HUD 的 **Settings → Experimental → Custom agents**。
+2. 在 **Browser extensions / Connected bridges** 列表中看到 **Muse**，点击 **Enable** 即可立即生效。
+3. 打开或刷新 `https://muse.ai/` 即可开始使用。
 
 ---
 
@@ -13,75 +32,38 @@ https://muse.ai/* (Content Script: muse-adapter.js)
         │  chrome.runtime messages
         ▼
 MV3 Service Worker (background.js)
-        │  Chrome Native Messaging (stdin/stdout 4-byte LE framing)
+        │  1. Primary: chrome.runtime.connectNative("app.agenthud.bridge")  [Agent HUD built-in relay]
+        │  2. Fallback: chrome.runtime.connectNative("app.agenthud.muse")   [Optional Node.js host/bridge.mjs]
         ▼
-host/bridge.mjs  (Node.js >= 20, zero dependencies)
-   ├──▶ <Agent HUD data_dir>/custom-bridge.sock  (NDJSON v1 bidirectional)
-   ├──▶ Fallback: ~/.agent-hud/bin/agent-hud hook custom-muse
-   └──▶ Local test socket: ~/.agent-hud/bridges/muse-ctl.sock (scripts/ctl.mjs)
+<Agent HUD data_dir>/custom-bridge.sock  (NDJSON v1 bidirectional)
 ```
 
 ---
 
-## 快速安装 / Quick Install
+## 传统独立宿主安装（可选 / Legacy Standalone Fallback）
 
-### 1. 在 Chrome 加载扩展 / Load Unpacked Extension
-
-1. 打开 `chrome://extensions`（Open `chrome://extensions`）。
-2. 开启右上角 **开发者模式**（Enable **Developer mode**）。
-3. 点击 **加载已解压的扩展程序**（Click **Load unpacked**），选择本仓库的 `extension/` 目录。
-4. 复制扩展卡片上显示的 32 位 **Extension ID**（Copy the 32-character Extension ID）。
-
-### 2. 安装 Native Messaging Host 并注册 `custom-muse`
-
-Requires **Node.js >= 20**.
+如果你的 Agent HUD 版本尚未内置 `app.agenthud.bridge`，或希望使用本地 `scripts/ctl.mjs` 调试 CLI，可以运行独立 Node.js（>=20）原生宿主安装脚本：
 
 ```bash
-./scripts/install.sh --id <YOUR_32_CHAR_EXTENSION_ID>
+./scripts/install.sh --id fhbefaecagbbaejnpobgiclkadmmmcfa
 ```
 
-可选指定浏览器 / Optional browser flag (`chrome` | `chromium` | `brave` | `arc` | `edge`):
+可选指定浏览器（`chrome` | `chromium` | `brave` | `arc` | `edge`）：
 
 ```bash
-./scripts/install.sh --id <YOUR_32_CHAR_EXTENSION_ID> --browser arc
+./scripts/install.sh --id fhbefaecagbbaejnpobgiclkadmmmcfa --browser arc
 ```
 
-安装脚本会自动完成：
-- 生成带 Node 绝对路径的 `host/run-bridge.sh`（避免 macOS Chrome 启动原生宿主时 `PATH` 缺少 Homebrew/nvm）。
-- 写入 Chrome `NativeMessagingHosts/app.agenthud.muse.json`。
-- 在 Agent HUD 的 `<data_dir>/custom-agents.json` 中注册 `"custom-muse": "Muse"`（若尚未注册）。
+### 本地调试 CLI / Local Control CLI (`scripts/ctl.mjs`)
 
-### 3. 刷新扩展并打开 Muse / Reload & Use
-
-1. 在 `chrome://extensions` 点击本扩展的 **刷新** 按钮。
-2. 打开或刷新 `https://muse.ai/`。
-3. 点击扩展图标查看状态面板：
-   - **Connected**：已通过 `custom-bridge.sock` 双向连接 Agent HUD。
-   - **Hook Fallback**：Agent HUD 未开启 `custom-bridge.sock` 时，自动降级为调用 `~/.agent-hud/bin/agent-hud hook custom-muse` 上报事件。
-
----
-
-## 本地调试 CLI / Local Control CLI (`scripts/ctl.mjs`)
-
-可通过本地控制 socket `~/.agent-hud/bridges/muse-ctl.sock` 直接测试扩展指令：
+仅在启用独立宿主 `host/bridge.mjs` 时可用，通过 `~/.agent-hud/bridges/muse-ctl.sock` 直接向扩展发送指令：
 
 ```bash
-# 查看桥接状态 / Check bridge status
 node scripts/ctl.mjs status
-
-# 聚焦 Muse 标签页 / Focus active Muse tab
 node scripts/ctl.mjs focus
-
-# 同步 Muse 用量配额 / Sync Muse usage quota
 node scripts/ctl.mjs quota
-
-# 发送消息到当前对话 / Send message to active Muse chat
 node scripts/ctl.mjs send "Hello from Agent HUD"
-
-# 新开对话并发送首条消息 / Start a new chat
 node scripts/ctl.mjs start "Explain MV3 service workers"
-
-# 停止当前生成 / Interrupt current generation
 node scripts/ctl.mjs interrupt
 ```
 
@@ -89,21 +71,20 @@ node scripts/ctl.mjs interrupt
 
 ## 协议说明 / Shared Protocol v1
 
-- **Upstream** (Bridge → Agent HUD):
-  - `{"type":"hello","agent_id":"custom-muse","name":"Muse","version":1,"capabilities":{"send":true,"start":true,"interrupt":true,"focus":true,"quota":true}}`
+- **Upstream** (Extension / Bridge → Agent HUD):
+  - `{"type":"hello","agent_id":"custom-muse","name":"Muse","version":1,"browser":"Chrome","extension_id":"fhbefaecagbbaejnpobgiclkadmmmcfa","capabilities":{"send":true,"start":true,"interrupt":true,"focus":true,"quota":true}}`
   - `{"type":"event","event":{"type":"session.created"|"session.turn.started"|"session.turn.completed"|"session.turn.interrupted"|"session.waiting"|"session.ended",...}}`
   - `{"type":"quota","provider":"muse","quota":{"week":12,"extra":40,"amount":"1.20","unit":"亿","weekReset":1735689600000,"at":1735000000000}}`
   - `{"type":"command_result","id":"...","ok":true,"session_id":"...","error":"..."}`
-- **Downstream** (Agent HUD → Bridge):
+- **Downstream** (Agent HUD → Extension / Bridge):
+  - `{"type":"hello_ack","ok":true,"enabled":true}`
   - `{"type":"command","id":"...","action":"send_message"|"start_session"|"interrupt"|"focus"|"sync_quota","session_id":"...","text":"...","title":"..."}`
 
 ---
 
 ## 故障排查 / Troubleshooting
 
-- **Popup 显示 `Disconnected` / `Native host has exited`**：
-  - 确认已运行 `./scripts/install.sh --id <Extension ID>` 且 ID 与 `chrome://extensions` 一致。
-  - 开启调试日志可设置环境变量 `AGENT_HUD_MUSE_DEBUG=1`。
-- **Agent HUD 未显示 `custom-muse` 会话**：
-  - 检查 Agent HUD 数据目录（macOS 默认 `~/Library/Application Support/app.agenthud.mac/custom-agents.json`）中是否包含 `"custom-muse": "Muse"`。
-  - 如使用自定义数据目录，请设置 `AGENTHUD_DATA_DIR`。
+- **Popup 显示 `Pending Enable` / `Enable in HUD Settings`**：
+  - 扩展已成功连接 Agent HUD，请在 **Settings → Experimental → Custom agents** 中点击 **Enable**。
+- **Popup 显示 `Disconnected`**：
+  - 确认 Agent HUD 已运行（内置 `app.agenthud.bridge` 会在启动时自动注册），或在 `chrome://extensions` 点击刷新扩展后点击 Popup 中的 **Reconnect**。

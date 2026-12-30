@@ -41,9 +41,12 @@ function renderStatus(data) {
   const tabs = data?.tabs || [];
   const quota = data?.lastQuota || null;
 
-  if (status.nativeConnected && status.hudConnected) {
+  if (status.nativeConnected && status.hudConnected && status.enabled) {
     overallBadge.textContent = "Connected";
     overallBadge.className = "pill pill-ok";
+  } else if (status.nativeConnected && status.hudConnected && !status.enabled) {
+    overallBadge.textContent = "Pending Enable";
+    overallBadge.className = "pill pill-warn";
   } else if (status.nativeConnected) {
     overallBadge.textContent = status.fallbackMode ? "Hook Fallback" : "Host Ready";
     overallBadge.className = "pill pill-warn";
@@ -52,9 +55,15 @@ function renderStatus(data) {
     overallBadge.className = "pill pill-muted";
   }
 
-  nativeStatusEl.textContent = status.nativeConnected ? "Connected" : "Offline";
-  if (status.hudConnected) {
-    hudStatusEl.textContent = "Socket Connected";
+  nativeStatusEl.textContent = status.nativeConnected
+    ? status.hostName === "app.agenthud.bridge"
+      ? "Built-in Bridge"
+      : "Standalone Host"
+    : "Offline";
+  if (status.hudConnected && status.enabled) {
+    hudStatusEl.textContent = "Enabled & Connected";
+  } else if (status.hudConnected && !status.enabled) {
+    hudStatusEl.textContent = "Enable in HUD Settings";
   } else if (status.fallbackMode) {
     hudStatusEl.textContent = "CLI Hook Fallback";
   } else {
